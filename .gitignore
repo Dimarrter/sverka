@@ -1,5 +1,7 @@
 .env
+.enc
 bot.db
 venv/
 __pycache__/
 *.log
+*.db*
