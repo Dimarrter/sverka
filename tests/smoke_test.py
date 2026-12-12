@@ -241,4 +241,129 @@ eng2._last_security_check = 0
 eng2.security_tick()
 check("security alert", any("password was changed" in m.lower() for m in admin_msgs[before:]))
 
+# --- /token: разрезанная cookie не режется (parse_token_args) ---
+check("token args plain", em.parse_token_args("a@x.com eyJhbGciOi") == ("a@x.com", "eyJhbGciOi"))
+check("token args split cookie", em.parse_token_args(
+    "a@x.com __Secure-next-auth.session-token.0=aaa; __Secure-next-auth.session-token.1=bbb")
+    == ("a@x.com", "__Secure-next-auth.session-token.0=aaa; __Secure-next-auth.session-token.1=bbb"))
+check("token args newline cookie", em.parse_token_args(
+    "a@x.com __Secure-next-auth.session-token.0=aaa;\n__Secure-next-auth.session-token.1=bbb")
+    == ("a@x.com", "__Secure-next-auth.session-token.0=aaa; __Secure-next-auth.session-token.1=bbb"))
+check("token args missing", em.parse_token_args("a@x.com") is None
+      and em.parse_token_args("") is None and em.parse_token_args("a@x.com   ") is None)
+check("cookie header normalizes", "\n" not in oa._cookie_header(
+    "  __Secure-next-auth.session-token.0=a;\n .1=b  "))
+
+# --- fetch_order: количество из описания (у FunPayAPI.Order нет amount) ---
+import funpay as fp  # noqa: E402
+w = fp.FunPayWorker(engine=None, notify_admin=notify_admin)
+check("fetch_order guard no account", w.fetch_order("X") is None)
+
+
+class FakeOrder:
+    id = "ORD9"
+    short_description = "✦ ChatGPT Plus • Аренда на 2 часа ⏳ , 3 шт"
+    sum = 420.0
+    buyer_id = 1301
+    buyer_username = "AmountBuyer"
+    subcategory = None
+    status = None
+
+
+class FakeAccount:
+    def get_order(self, oid):
+        return FakeOrder()
+
+
+w.account = FakeAccount()
+w.resolve_chat = lambda name: 9201
+d = w.fetch_order("ORD9")
+check("fetch_order amount from desc", d and d["amount"] == 3 and d["price"] == 420.0)
+check("fetch_order status str", d["status"] == "" and d["subcategory"] == "")
+check("fetch_order chat", d["chat_id"] == 9201 and d["buyer_name"] == "AmountBuyer")
+check("amount x hours", em.parse_hours(d["description"], d["amount"]) == 6)
+
+
+class FakeStatus:
+    name = "REFUNDED"
+
+
+class FakeSub:
+    name = "Аренда"
+
+
+class FakeOrder2(FakeOrder):
+    status = FakeStatus()
+    subcategory = FakeSub()
+
+
+class FakeAccount2:
+    def get_order(self, oid):
+        return FakeOrder2()
+
+
+w.account = FakeAccount2()
+d2 = w.fetch_order("ORD9")
+check("fetch_order status enum to str", d2["status"] == "REFUNDED" and d2["subcategory"] == "Аренда")
+for desc, want in (("2 шт", 2), ("3 x", 3), ("2*", 2), ("4 ×", 4), ("2 шт.", 2),
+                   ("без количества", 1), ("2x5", 1)):
+    found = fp.FunPayWorker.AMOUNT_RE.search(desc)
+    got = max(1, int(found.group(1))) if found else 1
+    check(f"amount re {desc!r}", got == want)
+
+# --- /resend: повторная отправка данных + честный отказ при недоставке ---
+config.DB_PATH = os.path.join(TMP, "resend.db")
+db.DB_PATH = config.DB_PATH
+db.init_db()
+em.add_accounts_text("resend1@x.com|pw|mp||tok\nresend2@x.com|pw|mp||tok")
+eng_r = em.RentalEngine(notify_admin, send_funpay)
+rorder = {"id": "RSND1", "description": "ChatGPT Plus • Аренда на 2 часа", "price": 140,
+          "buyer_id": 1101, "buyer_name": "ResendBuyer", "amount": 1,
+          "subcategory": "Аренда", "chat_id": 9001}
+eng_r.on_new_order(rorder)
+check("resend ok", "повторно отправлены" in eng_r.admin_resend("RSND1"))
+check("resend unknown order", "не найдена" in eng_r.admin_resend("NOPE"))
+
+
+def send_fail(chat_id, text):
+    sent.append((chat_id, text))
+    return False
+
+
+eng_r.send_funpay = send_fail
+check("resend fail honest", "Не удалось" in eng_r.admin_resend("RSND1"))
+before = len(admin_msgs)
+eng_r.on_new_order(dict(rorder, id="RSND2", buyer_id=1102, buyer_name="B2", chat_id=9002))
+check("deliver fail alerts resend", any("/resend RSND2" in m for m in admin_msgs[before:]))
+
+# --- код не помечается выданным, если FunPay не принял сообщение ---
+mailer.fetch_openai_mail = lambda *a, **k: {"kind": "login", "code": "777777", "subject": "code", "error": ""}
+eng_r.on_message(9001, 1101, "ResendBuyer", "код")
+check("code flag stays 0 on fail", db.rental_by_order("RSND1")["code_sent"] == 0)
+check("code fail admin hint", any("/code RSND1" in m for m in admin_msgs))
+eng_r.send_funpay = send_funpay
+eng_r.on_message(9001, 1101, "ResendBuyer", "код")
+check("code retry delivered", "777777" in last_text()
+      and db.rental_by_order("RSND1")["code_sent"] == 1)
+
+# --- анти-спам очереди: повторные попытки не спамят покупателя и админа ---
+config.DB_PATH = os.path.join(TMP, "antispam.db")
+db.DB_PATH = config.DB_PATH
+db.init_db()
+eng_q = em.RentalEngine(notify_admin, send_funpay, resolve_chat=lambda name: 0)
+qorder = {"id": "SPAM1", "description": "ChatGPT Plus • Аренда на 2 часа", "price": 140,
+          "buyer_id": 1201, "buyer_name": "QueueBuyer", "amount": 1,
+          "subcategory": "Аренда", "chat_id": 9101}
+check("queue first notify", eng_q.on_new_order(qorder) == "нет свободных аккаунтов")
+n_sent, n_admin = len(sent), len(admin_msgs)
+eng_q.retry_pending(force_now=True)
+eng_q.retry_pending(force_now=True)
+check("queue repeat silent buyer", len(sent) == n_sent)
+check("queue repeat silent admin", len(admin_msgs) == n_admin)
+db.add_pending_order("NOTRENT", dict(qorder, id="NOTRENT", description="CS2 PRIME пустой инвентарь",
+                                     subcategory="CS2"), "no_accounts")
+db.add_pending_order("REF1", dict(qorder, id="REF1", status="REFUNDED"), "no_accounts")
+eng_q.retry_pending(force_now=True)
+check("queue cleaned non-rental/refund", db.pending_count() == 1)
+
 print(f"\nALL {ok} CHECKS PASSED")
