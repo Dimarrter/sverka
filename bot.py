@@ -324,16 +324,20 @@ async def admin_command(m: Message, command: CommandObject):
 async def cmd_token(m: Message, command: CommandObject):
     if not is_admin(m):
         return
-    args = (command.args or "").split()
-    if len(args) != 2:
-        await m.answer("Формат: /token email session_token")
+    parsed = engine_mod.parse_token_args(command.args or "")
+    if not parsed:
+        await m.answer("Формат: /token email session_token\n"
+                       "Разрезанную cookie можно вставлять целиком, с пробелами:\n"
+                       "/token email __Secure-next-auth.session-token.0=...; "
+                       "__Secure-next-auth.session-token.1=...")
         return
-    ok = db.update_account(args[0], session_token=args[1])
+    email_addr, token = parsed
+    ok = db.update_account(email_addr, session_token=token)
     try:
         await m.delete()
     except Exception:
         pass
-    await m.answer(("✅ Токен обновлён: " if ok else "Аккаунт не найден: ") + escape(args[0]))
+    await m.answer(("✅ Токен обновлён: " if ok else "Аккаунт не найден: ") + escape(email_addr))
 
 
 @router.message(Command("rotate"))

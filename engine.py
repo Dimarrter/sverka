@@ -69,6 +69,23 @@ def is_rental_lot(description: str, subcategory: str = "") -> bool:
     return any(k in text for k in RENT_KEYWORDS)
 
 
+def parse_token_args(args: str) -> tuple[str, str] | None:
+    """
+    Аргументы /token: «email значение». Значение берётся целиком до конца строки:
+    разрезанная cookie (__Secure-next-auth.session-token.0=...; .1=...) содержит
+    пробелы и не должна резаться обычным split(). Лишние пробелы и переносы строк
+    внутри значения схлопываются в один пробел — в cookie их быть не может.
+    """
+    parts = (args or "").split(None, 1)
+    if len(parts) != 2:
+        return None
+    email_addr = parts[0].strip()
+    token = " ".join(parts[1].split())
+    if not email_addr or not token:
+        return None
+    return email_addr, token
+
+
 class RentalEngine:
     """
     notify_admin(text_html) — уведомление админу в Telegram (потокобезопасная обёртка).

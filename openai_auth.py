@@ -41,8 +41,9 @@ def _cookie_header(session_token: str) -> str:
     """
     Допускает как голое значение cookie, так и готовую строку cookie
     (полезно, если NextAuth разбил токен на части: ...session-token.0=...; .1=...).
+    Переносы строк и повторные пробелы схлопываются: в HTTP-заголовке их быть не должно.
     """
-    token = (session_token or "").strip()
+    token = " ".join((session_token or "").split())
     if not token:
         return ""
     if token.startswith("__Secure-next-auth.session-token") or ";" in token:
