@@ -3,13 +3,29 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if command -v python3 >/dev/null 2>&1; then PY=python3
-elif command -v python >/dev/null 2>&1; then PY=python
-else
-  echo "[ОШИБКА] Python не найден. Установите python3 (3.11+) и пакет python3-venv."
+# Подходит Python 3.10–3.13: aiogram 3.13.1 / pydantic-core 2.23.4 под 3.14 не собираются.
+ok_py() {
+  command -v "$1" >/dev/null 2>&1 &&
+    "$1" -c "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] <= (3,13) else 1)" >/dev/null 2>&1
+}
+
+PY=""
+for cand in python3.12 python3.11 python3.13 python3.10 python3 python; do
+  if ok_py "$cand"; then PY="$cand"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "[ОШИБКА] Нужен Python 3.10–3.13 (рекомендуется 3.12). Python 3.14 пока не подходит."
+  echo "Debian/Ubuntu: sudo apt install python3.12 python3.12-venv"
   exit 1
 fi
+echo "Используемый Python: $("$PY" --version 2>&1)"
 
+# пересоздаём venv, если он собран несовместимым Python
+if [ -x venv/bin/python ] && ! venv/bin/python -c \
+  "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] <= (3,13) else 1)" >/dev/null 2>&1; then
+  echo "[!] venv создан несовместимым Python — пересоздаю..."
+  rm -rf venv
+fi
 if [ ! -x venv/bin/python ]; then
   echo "[1/4] Создаю виртуальное окружение venv..."
   "$PY" -m venv venv
