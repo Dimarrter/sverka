@@ -42,7 +42,19 @@ OpenAI не документированы и могут поменяться; �
 бот честно сообщит вам, что доступ нужно закрыть вручную (Settings → Security →
 Active sessions → Log out all, либо смена пароля аккаунта).
 
-## Установка (Windows / PowerShell)
+## Быстрый запуск
+
+* **Windows:** двойной клик по **`start.bat`** — скрипт сам найдёт Python,
+  создаст `venv`, поставит зависимости, создаст `.env` и `accounts.txt` из
+  примеров и запустит бота. Смоук-тесты без запуска: `start.bat test`.
+* **Linux/macOS:** `./start.sh` (смоук-тесты: `./start.sh test`).
+
+При первом запуске скрипт сообщит, что не заполнен `FUNPAY_GOLDEN_KEY`:
+откройте `.env` (golden_key + User-Agent, см. ниже), при желании `BOT_TOKEN`/
+`ADMIN_ID` для Telegram-панели, добавьте аккаунты в `accounts.txt` — и запустите
+файл ещё раз. Остановка бота: `Ctrl+C` в его окне.
+
+## Установка вручную (Windows / PowerShell)
 
 ```powershell
 py -3.12 -m venv venv
