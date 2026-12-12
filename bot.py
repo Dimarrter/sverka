@@ -30,7 +30,7 @@ import db
 import engine as engine_mod
 from config import (
     ACCOUNTS_FILE, ADMIN_ID, BOT_TOKEN, FUNPAY_GOLDEN_KEY, FUNPAY_POLL_INTERVAL,
-    TELEGRAM_PROXY, WARN_BEFORE_MINUTES,
+    FUNPAY_USER_AGENT, TELEGRAM_PROXY, WARN_BEFORE_MINUTES,
 )
 from funpay import FunPayWorker
 
@@ -98,7 +98,9 @@ def fmt_left(seconds: float) -> str:
 
 
 async def prices():
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+    headers = {"User-Agent": FUNPAY_USER_AGENT, "Accept-Language": "ru,en;q=0.8"}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6),
+                                     headers=headers) as session:
         async with session.get(PROFILE) as response:
             response.raise_for_status()
             page = await response.text()
@@ -297,6 +299,7 @@ async def admin_command(m: Message, command: CommandObject):
             pending_input = "add"
             await m.answer(**await screen("add", ADMIN_ID, True))
             return
+        pending_input = None  # данные пришли в самой команде — режим ожидания не нужен
         added, updated, skipped = await asyncio.to_thread(engine_mod.add_accounts_text, args)
         try:
             await m.delete()  # убираем сообщение с паролями

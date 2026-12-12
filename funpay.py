@@ -4,6 +4,7 @@ FunPay-воркер на FunPayAPI: слушает заказы и сообще�
 Работает в отдельном потоке (библиотека синхронная). Ядро аренды — engine.RentalEngine.
 """
 import logging
+import re
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,11 @@ log = logging.getLogger("funpay")
 
 
 class FunPayWorker(threading.Thread):
+    # «3 шт», «2 x», «2*» — количество в описании заказа (для расчёта длительности).
+    AMOUNT_RE = re.compile(r"(\d{1,3})\s*(?:шт\.?|x|\*|×)\b", re.I)
+    # Как часто можно тревожить админа об обрыве связи с FunPay (секунд).
+    FAIL_NOTIFY_INTERVAL = 300
+
     def __init__(self, engine, notify_admin):
         super().__init__(daemon=True, name="funpay-worker")
         self.engine = engine
@@ -29,6 +35,8 @@ class FunPayWorker(threading.Thread):
         self._stop = threading.Event()
         self.last_ok = 0.0
         self.status = "запуск…"
+        self._last_fail_notify = 0.0
+        self._was_down = False
 
     # ---------------- отправка ----------------
 
@@ -45,11 +53,13 @@ class FunPayWorker(threading.Thread):
                 log.warning("send_message(%s) попытка %s: %s", chat_id, attempt + 1, e)
                 time.sleep(3 * (attempt + 1))
         self.notify_admin(f"❗ Не удалось отправить сообщение в чат FunPay {chat_id}. "
-                          f"Текст: {text[:300]}")
+                          f"Текст: {escape(text[:300])}")
         return False
 
     def resolve_chat(self, buyer_username: str) -> int:
         try:
+            if self.account is None:
+                return 0
             chat = self.account.get_chat_by_name(buyer_username, True)
             if chat:
                 return chat.id
@@ -58,19 +68,34 @@ class FunPayWorker(threading.Thread):
         return 0
 
     def fetch_order(self, order_id: str) -> dict | None:
-        """Полные данные заказа для ручной выдачи /deliver."""
+        """
+        Полные данные заказа для ручной выдачи /deliver.
+        FunPayAPI.Order (страница заказа) не содержит amount/price/subcategory_name —
+        эти поля есть только у OrderShortcut из ленты заказов, поэтому количество
+        разбираем из описания сами.
+        """
         try:
+            if self.account is None:
+                log.warning("fetch_order(%s): FunPay ещё не подключён", order_id)
+                return None
             o = self.account.get_order(order_id)
+            description = getattr(o, "short_description", None) or getattr(o, "full_description", None) or ""
+            amount = 1
+            found = self.AMOUNT_RE.search(description)
+            if found:
+                amount = max(1, int(found.group(1)))
+            subcategory = getattr(o, "subcategory", None)
+            status = getattr(o, "status", None)
             return {
                 "id": o.id,
-                "description": o.short_description or o.full_description or "",
-                "price": o.sum,
-                "buyer_id": o.buyer_id,
-                "buyer_name": o.buyer_username,
-                "amount": 1,
-                "subcategory": o.subcategory.name if o.subcategory else "",
+                "description": description,
+                "price": getattr(o, "sum", 0.0) or 0.0,
+                "buyer_id": getattr(o, "buyer_id", 0) or 0,
+                "buyer_name": getattr(o, "buyer_username", "") or "",
+                "amount": amount,
+                "subcategory": subcategory.name if subcategory is not None else "",
                 "chat_id": self.resolve_chat(o.buyer_username),
-                "status": o.status,
+                "status": getattr(status, "name", str(status)) if status is not None else "",
             }
         except Exception as e:
             log.warning("fetch_order(%s): %s", order_id, e)
@@ -90,8 +115,14 @@ class FunPayWorker(threading.Thread):
                 runner = Runner(self.account)
                 self.status = f"онлайн, продавец {self.account.username}"
                 log.info("FunPay подключён: %s (id %s)", self.account.username, self.account.id)
-                self.notify_admin(f"🤖 FunPay-бот запущен: {self.account.username}. "
-                                  f"Автовыдача включена, свободных аккаунтов: {db.free_accounts_count()}.")
+                if self._was_down:
+                    self._was_down = False
+                    self._last_fail_notify = 0.0
+                    self.notify_admin(f"✅ FunPay снова на связи: {escape(self.account.username)}. "
+                                      f"Свободных аккаунтов: {db.free_accounts_count()}.")
+                else:
+                    self.notify_admin(f"🤖 FunPay-бот запущен: {escape(self.account.username)}. "
+                                      f"Автовыдача включена, свободных аккаунтов: {db.free_accounts_count()}.")
                 for event in runner.listen(requests_delay=FUNPAY_REQUESTS_DELAY):
                     if self._stop.is_set():
                         break
@@ -102,9 +133,15 @@ class FunPayWorker(threading.Thread):
                         log.exception("Ошибка обработки события %s", event.type)
             except Exception as e:
                 self.status = f"ошибка: {type(e).__name__}"
+                self.account = None
                 log.warning("FunPay-воркер упал: %s. Переподключение через 20 с.", e)
-                self.notify_admin(f"⚠️ FunPay-бот потерял соединение ({type(e).__name__}: {e}). "
-                                  f"Переподключение через 20 с. Проверьте golden_key и User-Agent.")
+                now = time.time()
+                if now - self._last_fail_notify >= self.FAIL_NOTIFY_INTERVAL:
+                    self._last_fail_notify = now
+                    self._was_down = True
+                    self.notify_admin(f"⚠️ FunPay-бот потерял соединение "
+                                      f"({type(e).__name__}: {escape(str(e))}). "
+                                      f"Переподключение каждые 20 с. Проверьте golden_key и User-Agent.")
                 time.sleep(20)
 
     def _handle(self, event):
