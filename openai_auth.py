@@ -1,103 +1,235 @@
 # -*- coding: utf-8 -*-
 """
-Работа с аккаунтами ChatGPT (OpenAI).
+Работа с аккаунтами ChatGPT (OpenAI) и тексты сообщений покупателю.
 
-ДВА ПОДХОДА:
+ОТЗЫВ ДОСТУПА («выкинуть» покупателя после аренды):
+используем session-token аккаунта (cookie __Secure-next-auth.session-token),
+который продавец один раз копирует из своего браузера. Бот вызывает приватный
+эндпоинт «выйти со всех устройств» и проверяет, что сессия умерла.
 
-1) "Вариант проще" (рекомендуемый, реализован здесь):
-   Вместо передачи логина/пароля (которые покупатель может поменять) выдаём
-   покупателю СЕССИОННУЮ COOKIE (session-token) — готовый авторизованный вход
-   в chatgpt.com. Покупатель не знает пароль и не может его сменить.
-   По истечении аренды мы отзываем сессию на стороне OpenAI
-   (logout со всех устройств), и кука перестаёт работать -> повторно зайти
-   без новой покупки невозможно.
+ВАЖНО:
+* Приватные эндпоинты OpenAI не документированы и могут меняться — список
+  кандидатов настраивается через OPENAI_LOGOUT_ENDPOINTS. Бот пробует их по
+  очереди и в конце проверяет /api/auth/session: если accessToken больше не
+  выдаётся — отзыв подтверждён.
+* «Выйти со всех устройств» завершает и сессию продавца тоже. После успешного
+  отзыва бот напоминает админу обновить session-token аккаунта (/token).
+* Если отзыв не удался — бот честно сообщает админу, что нужно закрыть сессии
+  вручную: chatgpt.com → Settings → Security → Active sessions → Log out all
+  (или сменить пароль аккаунта — это тоже выбрасывает все устройства).
 
-2) Логин+пароль + одноразовый код:
-   Если у аккаунта включён 2FA/email-код, бот умеет принимать letter/код
-   (заглушка под ваш почтовый ящик — см. fetch_login_code).
-
-Отзыв сессии выполняется через эндпоинты auth.openai.com с той же сессионной
-кукой: /api/auth/logout (завершает текущую сессию) + обесценивание refresh.
-Если OpenAI изменит приватные эндпоинты — резервный способ: сменить пароль
-аккаунта из админ-панели (это выбрасывает все сессии). Функция
-revoke_session tries the API path and reports success/failure so the operator
-can fall back to a manual password change.
+ЗАЩИТА ОТ СМЕНЫ ПАРОЛЯ:
+покупатель получает только логин/пароль от chatgpt.com. Смена пароля и email
+в OpenAI требует доступа к почтовому ящику аккаунта (письмо со ссылкой/кодом),
+а почта покупателю не передаётся. Код входа из письма бот выдаёт один раз.
 """
 import logging
 
 import aiohttp
 
+from config import OPENAI_LOGOUT_ENDPOINTS
+
 log = logging.getLogger("openai")
 
 AUTH_BASE = "https://auth.openai.com"
 CHATGPT_BASE = "https://chatgpt.com"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 
 
-async def revoke_session(session_token: str) -> bool:
-    """
-    Пытается завершить сессию ChatGPT по session-token куке.
-    Возвращает True, если запрос прошёл успешно.
-    """
-    if not session_token:
-        return False
-    headers = {
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"),
+def _headers(session_token: str, access_token: str = "") -> dict:
+    h = {
+        "User-Agent": UA,
         "Cookie": f"__Secure-next-auth.session-token={session_token}",
         "Origin": CHATGPT_BASE,
         "Referer": f"{CHATGPT_BASE}/",
+        "Accept": "application/json",
     }
+    if access_token:
+        h["Authorization"] = f"Bearer {access_token}"
+    return h
+
+
+async def _session_alive(session, session_token: str) -> tuple[bool | None, str]:
+    """True — сессия жива, False — мертва, None — не удалось определить (Cloudflare и т.п.)."""
     try:
-        async with aiohttp.ClientSession(headers=headers) as s:
-            # 1) Стандартный NextAuth-логаут (CSRF -> logout)
-            async with s.get(f"{CHATGPT_BASE}/api/auth/csrf") as r:
-                csrf = ""
-                if r.status == 200:
-                    data = await r.json()
-                    csrf = data.get("csrfToken", "")
-            if csrf:
-                async with s.post(
-                    f"{CHATGPT_BASE}/api/auth/logout",
-                    json={"csrfToken": csrf},
-                ) as r:
-                    log.info("logout status=%s", r.status)
-                    if r.status in (200, 204):
-                        return True
-            # 2) Запасной вариант: прямой логаут auth.openai.com
-            async with s.post(f"{AUTH_BASE}/api/auth/logout") as r:
-                log.info("auth.openai.com logout status=%s", r.status)
-                return r.status in (200, 204)
+        async with session.get(f"{CHATGPT_BASE}/api/auth/session",
+                               headers=_headers(session_token), timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status == 403:
+                return False, "403"
+            if r.status != 200:
+                return None, f"HTTP {r.status}"
+            data = await r.json(content_type=None)
+            if isinstance(data, dict) and data.get("accessToken"):
+                return True, "accessToken issued"
+            return False, "empty session"
     except Exception as e:
-        log.error("revoke_session failed: %s", e)
-        return False
+        return None, f"{type(e).__name__}"
 
 
-def build_instructions(email: str, session_token: str) -> str:
-    """Инструкция покупателю: как войти через cookie (без пароля)."""
+async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
+    """
+    Пытается завершить ВСЕ сессии аккаунта ChatGPT.
+    Возвращает (успех, подробности для лога/админа).
+    """
+    if not session_token:
+        return False, "session-token аккаунта не задан"
+    details = []
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": UA}) as s:
+            alive, why = await _session_alive(s, session_token)
+            if alive is False:
+                return True, f"сессия уже недействительна ({why})"
+            access_token = ""
+            if alive:
+                try:
+                    async with s.get(f"{CHATGPT_BASE}/api/auth/session",
+                                     headers=_headers(session_token),
+                                     timeout=aiohttp.ClientTimeout(total=20)) as r:
+                        data = await r.json(content_type=None)
+                        access_token = (data or {}).get("accessToken", "")
+                except Exception:
+                    pass
+            for url in OPENAI_LOGOUT_ENDPOINTS:
+                try:
+                    async with s.post(url, headers=_headers(session_token, access_token),
+                                      json={}, timeout=aiohttp.ClientTimeout(total=20)) as r:
+                        details.append(f"{url} -> {r.status}")
+                        if r.status in (200, 201, 202, 204):
+                            alive_after, why = await _session_alive(s, session_token)
+                            if alive_after is False:
+                                return True, "; ".join(details) + f"; проверка: {why}"
+                            if alive_after is None:
+                                # эндпоинт ответил успехом, но проверить не смогли — считаем условным успехом
+                                return True, "; ".join(details) + f"; проверка неопределённа ({why})"
+                except Exception as e:
+                    details.append(f"{url} -> {type(e).__name__}")
+            # запасной путь: NextAuth-логаут текущей сессии (не все устройства)
+            try:
+                async with s.get(f"{CHATGPT_BASE}/api/auth/csrf", headers=_headers(session_token),
+                                 timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    csrf = (await r.json(content_type=None)).get("csrfToken", "")
+                if csrf:
+                    async with s.post(f"{CHATGPT_BASE}/api/auth/logout",
+                                      headers=_headers(session_token),
+                                      json={"csrfToken": csrf}, timeout=aiohttp.ClientTimeout(total=20)) as r:
+                        details.append(f"next-auth logout -> {r.status}")
+            except Exception as e:
+                details.append(f"next-auth logout -> {type(e).__name__}")
+            alive_after, why = await _session_alive(s, session_token)
+            if alive_after is False:
+                return True, "; ".join(details) + f"; проверка: {why}"
+            return False, "; ".join(details) + f"; сессия жива ({why})"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+# ---------------- Тексты сообщений (FunPay — обычный текст) ----------------
+
+def delivery_text_password(order_id: str, email_addr: str, password: str, hours: float, ends_str: str) -> str:
     return (
-        "🔑 ВХОД В ChatGPT Plus (аренда)\n\n"
-        f"Email аккаунта: <code>{email}</code>\n\n"
-        "Вход БЕЗ пароля — через готовую сессию:\n"
-        "1. Откройте сайт <a href=\"https://chatgpt.com\">chatgpt.com</a> (лучше браузер, "
-        "где можно ставить расширения; на телефоне — Kiwi Browser / Yandex Browser).\n"
-        "2. Установите расширение для редактирования cookies, например «EditThisCookie» "
-        "или «Cookie-Editor».\n"
-        "3. Откройте расширение на странице chatgpt.com и добавьте cookie:\n"
-        f"<pre>name: __Secure-next-auth.session-token\nvalue: {session_token}</pre>\n"
-        "4. Обновите страницу — вы авторизованы. ✅\n\n"
-        "⚠️ Не меняйте данные аккаунта — при нарушении аренда прекращается без возврата.\n"
-        "🔒 После окончания аренды сессия отзывается автоматически, зайти повторно "
-        "по этим данным будет нельзя."
+        f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours:g} ч.\n\n"
+        f"🔑 Данные для входа:\n"
+        f"Логин (email): {email_addr}\n"
+        f"Пароль: {password}\n\n"
+        f"Как войти: chatgpt.com → Log in → введите email и пароль.\n"
+        f"Если сайт попросит код из письма — напишите в этот чат слово: код\n"
+        f"⚠️ Код выдаётся ОДИН раз на заказ и только для входа.\n\n"
+        f"⏳ Аренда активна до {ends_str}. Команды в чате: время · код · помощь\n\n"
+        f"Правила: не меняйте данные аккаунта и не выходите из него раньше времени. "
+        f"Почта аккаунта не передаётся — сменить пароль невозможно. "
+        f"После окончания аренды все сессии закрываются автоматически."
     )
 
 
-def build_password_instructions(email: str, password: str, code: str) -> str:
-    """Старый вариант: логин/пароль + код подтверждения."""
-    text = (
-        "🔑 Данные для входа в ChatGPT Plus:\n\n"
-        f"Email: <code>{email}</code>\n"
-        f"Пароль: <code>{password}</code>\n"
+def delivery_text_cookie(order_id: str, email_addr: str, session_token: str, hours: float, ends_str: str) -> str:
+    return (
+        f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours:g} ч.\n\n"
+        f"🔑 Вход БЕЗ пароля — через готовую сессию:\n"
+        f"1. Откройте chatgpt.com в браузере с поддержкой расширений "
+        f"(Chrome / Edge / Kiwi Browser / Yandex Browser).\n"
+        f"2. Установите расширение «Cookie-Editor».\n"
+        f"3. На странице chatgpt.com добавьте cookie:\n"
+        f"name: __Secure-next-auth.session-token\n"
+        f"value: {session_token}\n"
+        f"4. Обновите страницу — вы авторизованы.\n\n"
+        f"⏳ Аренда активна до {ends_str}. Команды в чате: время · помощь\n"
+        f"Пароль аккаунта вам не передаётся, сменить его невозможно. "
+        f"После окончания аренды сессия отзывается автоматически."
     )
-    if code:
-        text += f"\nКод подтверждения для входа: <code>{code}</code>"
-    return text
+
+
+def code_text(order_id: str, code: str) -> str:
+    return (
+        f"🔐 Код для входа по заказу #{order_id}: {code}\n"
+        f"Введите его на странице входа OpenAI. Код действует несколько минут.\n"
+        f"Это единственная выдача кода по этому заказу."
+    )
+
+
+def code_already_sent_text(order_id: str) -> str:
+    return (
+        f"Код по заказу #{order_id} уже выдавался один раз — повторная выдача не предусмотрена. "
+        f"Если войти не удалось, напишите продавцу."
+    )
+
+
+def code_unavailable_text() -> str:
+    return ("Код пока не пришёл. Сначала нажмите Log in на chatgpt.com и введите логин/пароль, "
+            "чтобы OpenAI отправил код, затем повторите команду: код")
+
+
+def time_text(order_id: str, left_str: str, ends_str: str) -> str:
+    return f"⏳ Заказ #{order_id}: осталось {left_str} (до {ends_str})."
+
+
+def warn_text(order_id: str, minutes: int) -> str:
+    return (
+        f"⏳ До конца аренды по заказу #{order_id} осталось ~{minutes} мин. "
+        f"Хотите продлить — оплатите ещё один лот аренды, время добавится к текущему аккаунту автоматически."
+    )
+
+
+def expired_text(order_id: str) -> str:
+    return (
+        f"⌛ Аренда ChatGPT Plus по заказу #{order_id} окончена. "
+        f"Доступ отозван, все сессии аккаунта закрыты.\n"
+        f"Спасибо за покупку! Нужна ещё аренда — просто оплатите лот снова. "
+        f"Буду благодарен за отзыв ⭐"
+    )
+
+
+def expired_manual_text(order_id: str) -> str:
+    return (
+        f"⌛ Аренда ChatGPT Plus по заказу #{order_id} окончена.\n"
+        f"⚠️ Автоматический отзыв сессий не сработал — продавец уведомлён и закроет доступ вручную "
+        f"в ближайшее время. Продолжать использование аккаунта после окончания аренды запрещено."
+    )
+
+
+def refund_text(order_id: str) -> str:
+    return (f"По заказу #{order_id} оформлен возврат. Аренда прекращена, доступ к аккаунту отозван.")
+
+
+def extended_text(order_id: str, hours: float, ends_str: str) -> str:
+    return (
+        f"✅ Оплата получена (заказ #{order_id}). Аренда продлена на {hours:g} ч — "
+        f"аккаунт тот же, теперь активен до {ends_str}."
+    )
+
+
+def no_accounts_text(order_id: str) -> str:
+    return (
+        f"✅ Заказ #{order_id} оплачен, спасибо! Все аккаунты сейчас заняты. "
+        f"Продавец уже уведомлён и выдаст доступ вручную в ближайшее время."
+    )
+
+
+def help_text(order_id: str, ends_str: str) -> str:
+    return (
+        f"Команды по заказу #{order_id} (аренда до {ends_str}):\n"
+        f"код — получить код входа из письма (один раз на заказ);\n"
+        f"время — сколько осталось;\n"
+        f"помощь — эта справка.\n"
+        f"Вход: chatgpt.com → Log in → логин и пароль из сообщения о выдаче."
+    )

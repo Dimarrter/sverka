@@ -1,57 +1,86 @@
-"""Telegram-меню и мониторинг продаж FunPay."""
+# -*- coding: utf-8 -*-
+"""
+FastGoMarket · FunPay-автовыдача аренды ChatGPT Plus + Telegram-панель админа.
+
+Что делает бот:
+  * слушает FunPay (FunPayAPI): новый оплаченный заказ аренды -> мгновенная выдача
+    логина/пароля (или cookie-сессии) в чат покупателя и запуск таймера;
+  * команда «код» в чате FunPay -> одноразовая выдача кода входа из почты аккаунта;
+  * за N минут до конца — предупреждение; в конце — отзыв всех сессий ChatGPT
+    («выйти со всех устройств») и сообщение «аренда окончена» в чат FunPay;
+  * возврат заказа -> досрочное завершение с отзывом доступа;
+  * Telegram (необязательно): каталог, учёт аккаунтов, ручные команды админа.
+
+Запуск: python bot.py  (настройки в .env / .enc, список аккаунтов в accounts.txt).
+"""
 import asyncio
 import logging
 import re
 import time
-
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.filters import Command, CommandObject, CommandStart
 from html import escape
 
 import aiohttp
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import db
+import engine as engine_mod
 from config import (
-    ADMIN_ID,
-    BOT_TOKEN,
-    FUNPAY_POLL_INTERVAL,
-    TELEGRAM_PROXY,
+    ACCOUNTS_FILE, ADMIN_ID, BOT_TOKEN, FUNPAY_GOLDEN_KEY, FUNPAY_POLL_INTERVAL,
+    TELEGRAM_PROXY, WARN_BEFORE_MINUTES,
 )
-from funpay import FunPayClient
-import ledger
+from funpay import FunPayWorker
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("bot")
 
-bot = Bot(token=BOT_TOKEN, session=AiohttpSession(proxy=TELEGRAM_PROXY))
+# ---------------- уведомления админу ----------------
+
+_loop: asyncio.AbstractEventLoop | None = None
+bot: Bot | None = None
+if BOT_TOKEN:
+    bot = Bot(token=BOT_TOKEN, session=AiohttpSession(proxy=TELEGRAM_PROXY))
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
-fp = FunPayClient()
+
+def notify_admin(text_html: str):
+    """Потокобезопасно: вызывается из FunPay-потока и таймеров."""
+    log.info("ADMIN: %s", re.sub(r"<[^>]+>", "", text_html))
+    if bot is None or _loop is None or not ADMIN_ID:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            bot.send_message(ADMIN_ID, text_html, parse_mode="HTML", disable_web_page_preview=True),
+            _loop,
+        )
+    except Exception as e:
+        log.warning("notify_admin failed: %s", e)
+
+
+worker = FunPayWorker(engine=None, notify_admin=notify_admin)  # engine подставим ниже
+engine = engine_mod.RentalEngine(notify_admin=notify_admin, send_funpay=worker.send)
+worker.engine = engine
 
 pending_input = None
-
-
-def fmt_left(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    if h:
-        return f"{h} ч {m} мин"
-    return f"{m} мин {s} сек"
-
 
 PROFILE = "https://funpay.com/users/22108625/"
 OFFERS = {
     "82706264": "Пустой инвентарь",
     "82720825": "Украина",
+}
+PRICE_PER_HOUR = 70
+
+RENTAL_CARDS = {
+    "gpt1": ("1 час", "Разобрать один вопрос или отредактировать короткий текст."),
+    "gpt2": ("2 часа", "Подготовить план выступления и тезисы для слайдов."),
+    "gpt3": ("3 часа", "Разобрать учебную тему и потренироваться на примерах."),
+    "gpt4": ("4 часа", "Поработать над проектом от первого наброска до разбора деталей."),
+    "gpt5": ("5 часов", "Собрать материалы, написать черновик и вычитать готовую работу."),
 }
 
 
@@ -63,28 +92,8 @@ def link(label, url):
     return InlineKeyboardButton(text=label, url=url)
 
 
-RENTAL_CARDS = {
-    "gpt1": ("1 час", "Разобрать один вопрос или отредактировать короткий текст."),
-    "gpt2": ("2 часа", "Подготовить план выступления и тезисы для слайдов."),
-    "gpt3": ("3 часа", "Разобрать учебную тему и потренироваться на примерах."),
-    "gpt4": ("4 часа", "Поработать над проектом от первого наброска до разбора деталей."),
-    "gpt5": ("5 часов", "Собрать материалы, написать черновик и вычитать готовую работу."),
-}
-
-
-def rental_card(page):
-    duration, example = RENTAL_CARDS[page]
-    price = int(page[-1]) * 70
-    text = (
-        "<b>✦ ChatGPT Plus</b>   ·   Аренда аккаунта\n\n"
-        f"<blockquote><b>{duration}   ·   {price} ₽</b>\n{example}</blockquote>\n\n"
-        "🔒 <b>Аренда временно недоступна</b>"
-    )
-    tabs = []
-    for hours, key in enumerate(RENTAL_CARDS, start=1):
-        label = f"● {hours} ч" if page == key else f"{hours} ч"
-        tabs.append(button(label, key))
-    return text, [tabs, [button("‹ Каталог", "catalog")]]
+def fmt_left(seconds: float) -> str:
+    return engine_mod.fmt_left(seconds)
 
 
 async def prices():
@@ -102,40 +111,49 @@ async def prices():
     return result
 
 
+def rental_card(page):
+    duration, example = RENTAL_CARDS[page]
+    hours = int(page[-1])
+    price = hours * PRICE_PER_HOUR
+    free = db.free_accounts_count()
+    avail = (f"🟢 <b>Аренда доступна</b> · свободных аккаунтов: {free}" if free
+             else "🔴 <b>Все аккаунты сейчас заняты</b> — загляните позже")
+    text = (
+        "<b>✦ ChatGPT Plus</b>   ·   Аренда аккаунта\n\n"
+        f"<blockquote><b>{duration}   ·   {price} ₽</b>\n{example}</blockquote>\n\n"
+        f"{avail}\n\n"
+        "Оплата и выдача — на FunPay. После оплаты бот сразу пришлёт данные в чат заказа.\n"
+        "Команды в чате FunPay: <b>код</b> (один раз), <b>время</b>, <b>помощь</b>."
+    )
+    tabs = []
+    for h, key in enumerate(RENTAL_CARDS, start=1):
+        label = f"● {h} ч" if page == key else f"{h} ч"
+        tabs.append(button(label, key))
+    return text, [tabs, [link("Купить на FunPay ↗", PROFILE)], [button("‹ Каталог", "catalog")]]
+
+
 async def screen(page, user, admin):
     rows = []
+    now = time.time()
     if page == "home":
         text = "<b>FastGoMarket</b>\n\nВыберите товар или откройте свои покупки на FunPay."
         rows = [[button("🛍 Каталог", "catalog")],
-                [link("Мои покупки ↗", "https://funpay.com/orders/"), button("Помощь", "help")],
-                [button("⏳ Моя аренда", "rent")]]
+                [link("Мои покупки ↗", "https://funpay.com/orders/"), button("Помощь", "help")]]
         if admin:
-            rows += [[button("＋ Добавить аккаунт", "add"), button("Мои аккаунты", "stock")],
-                     [button("Заказы ChatGPT", "pending"), button("Тарифы", "rules")],
-                     [button("Активные аренды", "active"), button("Статистика", "stats")],
-                     [button("Продажи", "sales"), button("Связь с FunPay", "health")]]
+            rows += [[button("📦 Аккаунты", "stock"), button("＋ Добавить аккаунт", "add")],
+                     [button("⏳ Активные аренды", "active"), button("📊 Статистика", "stats")],
+                     [button("📡 Связь с FunPay", "health")]]
     elif page == "help":
-        text = ("<b>Помощь с заказом</b>\n\nОткройте «Мои покупки», выберите заказ "
-                "и напишите продавцу в чате. Укажите номер заказа и опишите вопрос.")
+        text = ("<b>Помощь с заказом</b>\n\nАренда выдаётся автоматически в чате заказа на FunPay "
+                "сразу после оплаты. Команды в чате: код · время · помощь.\n"
+                "Если что-то пошло не так — откройте «Мои покупки», выберите заказ и напишите продавцу.")
         rows = [[link("Мои покупки ↗", "https://funpay.com/orders/")], [link("Профиль продавца ↗", PROFILE)]]
-    elif page == "rent":
-        rental = db.active_rental(user)
-        left = rental["ends_at"] - time.time() if rental else 0
-        text = "<b>Моя аренда</b>\n\n" + (f"Осталось {fmt_left(left)}" if left > 0 else "Активных аренд нет.")
-        rows = [[button("Обновить", "rent"), button("Помощь", "help")]]
-    elif page == "sales" and admin:
-        text = "<b>Последние продажи</b>\n\n" + escape(status)
-        rows = [[link(f"Заказ #{oid} ↗", f"https://funpay.com/orders/{oid}/")] for oid in sales[:5]]
-        rows.append([button("Обновить", "sales")])
-    elif page == "health" and admin:
-        text = f"<b>Мониторинг FunPay</b>\n\n{escape(status)}\nИнтервал проверки — {FUNPAY_POLL_INTERVAL} с."
-        rows = [[button("Обновить", "health"), button("Продажи", "sales")]]
     elif page == "catalog":
         text = "<b>FastGoMarket  ·  Каталог</b>\n\nВыберите раздел для просмотра товаров."
-        rows = [[button("🔒 ChatGPT Plus · Аренда 1–5 ч", "gpt1")],
+        rows = [[button("✦ ChatGPT Plus · Аренда 1–5 ч", "gpt1")],
                 [button("🎮 CS2 Prime · Покупка", "cs2")]]
-    elif page in RENTAL_CARDS or (page == "preview" and admin):
-        text, rows = rental_card("gpt1" if page == "preview" else page)
+    elif page in RENTAL_CARDS:
+        text, rows = rental_card(page)
     elif page == "cs2" or page in OFFERS:
         try:
             available = await prices()
@@ -151,13 +169,65 @@ async def screen(page, user, admin):
                 if page in available:
                     text = (f"<b>🎮 CS2 Prime</b>\n{OFFERS[page]}\n\n"
                             f"<b>{available[page]}</b>\n\nПолный доступ · Продажа\n"
-                            "Продавец — FastGoMarket\n\n<i>Итоговую стоимость проверьте на FunPay.</i>")
+                            f"Продавец — FastGoMarket\n\n<i>Итоговую стоимость проверьте на FunPay.</i>")
                     rows = [[link("Открыть товар на FunPay ↗", f"https://funpay.com/lots/offer?id={page}")]]
                 else:
                     text = "Товар сейчас недоступен."
                 rows.append([button("‹ CS2 Prime", "cs2"), button("Помощь", "help")])
-    elif admin:
-        text, rows = ledger.panel(page)
+    elif page == "stock" and admin:
+        text = "<b>📦 Аккаунты ChatGPT</b>\n🟢 свободен · 🔴 в аренде\n"
+        for a in db.list_accounts():
+            busy = a["busy_order"]
+            mark = "🔴" if busy else ("🟢" if a["enabled"] else "⚪")
+            mail = "почта✓" if a["mail_password"] else "почта✗"
+            tok = "token✓" if a["session_token"] else "token✗"
+            line = f"{mark} {escape(a['email'])} · {a['mode']} · {mail} · {tok}"
+            if busy:
+                line += f" · #{busy} до {engine_mod.fmt_ends(a['busy_until'])}"
+            text += "\n" + line
+        text += ("\n\nДобавление: /addacc email|пароль|пароль_приложения_почты"
+                 "\nили строками в accounts.txt и /import. Токен для отзыва: /token email token")
+        rows = [[button("＋ Добавить", "add"), button("Обновить", "stock")], [button("Импорт accounts.txt", "import")]]
+    elif page == "add" and admin:
+        text = ("<b>＋ Добавление аккаунта</b>\n\nПришлите одной строкой:\n"
+                "<code>email|пароль|пароль_приложения_почты</code>\n"
+                "опционально: <code>|imap_host|session_token</code>\n\n"
+                "Пароль приложения почты нужен для одноразовой выдачи кода входа. "
+                "Сообщение с данными будет удалено из чата.")
+        rows = [[button("‹ Аккаунты", "stock")]]
+    elif page == "active" and admin:
+        rentals = db.all_active_rentals()
+        text = "<b>⏳ Активные аренды</b>"
+        for r in rentals:
+            text += (f"\n#{r['funpay_order_id']} · {escape(r['buyer_name'])} · {escape(r['email'])}"
+                     f"\nосталось {fmt_left(r['ends_at'] - now)} · код {'выдан' if r['code_sent'] else 'не выдан'}")
+            rows.append([button(f"⛔ Завершить #{r['funpay_order_id']}", "endconfirm:" + r["funpay_order_id"])])
+        if not rentals:
+            text += "\nАктивных аренд нет."
+        rows.append([button("Обновить", "active")])
+    elif page.startswith("endconfirm:") and admin:
+        oid = page.split(":", 1)[1]
+        text = f"Завершить аренду #{oid} сейчас и отозвать доступ?"
+        rows = [[button("Да, завершить", "end:" + oid), button("Отмена", "active")]]
+    elif page == "stats" and admin:
+        s = db.stats()
+        text = (f"<b>📊 Статистика</b>\n\nАккаунтов: {s['accounts']} (свободно {s['free']})\n"
+                f"Активных аренд: {s['active']}\nВсего аренд: {s['total']} · часов: {s['hours']:g}\n"
+                f"Кодов выдано: {s['codes']}\n"
+                f"Отзывов сессий: ✅ {s['kicked_ok']} · ⚠️ вручную {s['kick_fail']}")
+        rows = [[button("Обновить", "stats")]]
+    elif page == "health" and admin:
+        last = f"{int(now - worker.last_ok)} с назад" if worker.last_ok else "ещё не было"
+        text = (f"<b>📡 Связь с FunPay</b>\n\nСтатус: {escape(worker.status)}\n"
+                f"Последний успешный цикл: {last}\n"
+                f"Свободных аккаунтов: {db.free_accounts_count()}\n"
+                f"Проверка истёкших аренд каждые {FUNPAY_POLL_INTERVAL} с, "
+                f"предупреждение за {WARN_BEFORE_MINUTES} мин.")
+        rows = [[button("Обновить", "health")]]
+    elif page == "import" and admin:
+        added, updated = engine_mod.import_accounts_file(ACCOUNTS_FILE)
+        text = f"<b>Импорт accounts.txt</b>\nДобавлено: {added}, обновлено: {updated}."
+        rows = [[button("‹ Аккаунты", "stock")]]
     else:
         text = "Раздел недоступен."
     if page != "home":
@@ -166,18 +236,22 @@ async def screen(page, user, admin):
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
+def is_admin(m: Message) -> bool:
+    return m.chat.id == m.from_user.id == ADMIN_ID
+
+
+# ---------------- команды ----------------
+
 @router.message(CommandStart())
-@router.message(Command("menu", "catalog", "sales", "status", "help"))
+@router.message(Command("menu", "catalog", "help"))
 async def cmd_start(m: Message, command: CommandObject):
     global pending_input
-    admin = m.chat.id == m.from_user.id == ADMIN_ID
-    if admin:
+    if is_admin(m):
         pending_input = None
-    page = {"catalog": "catalog", "sales": "sales", "help": "help",
-            "status": "health" if admin else "rent"}.get(command.command, "home")
+    page = {"catalog": "catalog", "help": "help"}.get(command.command, "home")
     if command.command == "start":
         db.upsert_user(m.from_user.id, m.from_user.username or m.from_user.full_name)
-    await m.answer(**await screen(page, m.from_user.id, admin))
+    await m.answer(**await screen(page, m.from_user.id, is_admin(m)))
 
 
 @router.callback_query(F.data.startswith("shop:"))
@@ -188,8 +262,14 @@ async def navigate(query: CallbackQuery):
     admin = query.message.chat.id == query.from_user.id == ADMIN_ID
     global pending_input
     page = query.data[5:]
+    if page.startswith("end:") and admin:
+        oid = page.split(":", 1)[1]
+        result = await asyncio.to_thread(engine.admin_end, oid)
+        await query.message.edit_text(escape(result), reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[button("‹ Активные аренды", "active")]]))
+        return
     if admin:
-        pending_input = page if page == "add" or page.startswith("rule:") else None
+        pending_input = "add" if page == "add" else None
     view = await screen(page, query.from_user.id, admin)
     try:
         await query.message.edit_text(**view)
@@ -198,95 +278,170 @@ async def navigate(query: CallbackQuery):
             raise
 
 
-@router.message(Command("link"))
-async def cmd_link(m: Message):
-    await m.answer("Привязка аккаунта FunPay недоступна в проверочном режиме.")
+@router.message(Command("addacc", "accounts", "rentals", "stats", "import", "health"))
+async def admin_command(m: Message, command: CommandObject):
+    global pending_input
+    if not is_admin(m):
+        return
+    cmd = command.command
+    if cmd == "addacc":
+        args = (command.args or "").strip()
+        if not args:
+            pending_input = "add"
+            await m.answer(**await screen("add", ADMIN_ID, True))
+            return
+        result = await asyncio.to_thread(add_account_line, args)
+        try:
+            await m.delete()  # убираем сообщение с паролями
+        except Exception:
+            pass
+        await m.answer(result, parse_mode="HTML")
+        return
+    pending_input = None
+    page = {"accounts": "stock", "rentals": "active", "stats": "stats",
+            "import": "import", "health": "health"}[cmd]
+    await m.answer(**await screen(page, ADMIN_ID, True))
+
+
+def add_account_line(line: str) -> str:
+    parts = [p.strip() for p in line.split("|")]
+    if len(parts) < 2 or "@" not in parts[0]:
+        return "Формат: <code>email|пароль|пароль_приложения_почты[|imap_host][|session_token]</code>"
+    email_addr, password = parts[0], parts[1]
+    mail_password = parts[2] if len(parts) > 2 else ""
+    imap_host = parts[3] if len(parts) > 3 else ""
+    session_token = parts[4] if len(parts) > 4 else ""
+    created = db.add_account(email_addr, password, mail_password, imap_host, session_token)
+    return ("✅ Аккаунт добавлен: " if created else "🔁 Аккаунт обновлён: ") + escape(email_addr)
+
+
+@router.message(Command("token"))
+async def cmd_token(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    args = (command.args or "").split()
+    if len(args) != 2:
+        await m.answer("Формат: /token email session_token")
+        return
+    ok = db.update_account(args[0], session_token=args[1])
+    try:
+        await m.delete()
+    except Exception:
+        pass
+    await m.answer(("✅ Токен обновлён: " if ok else "Аккаунт не найден: ") + escape(args[0]))
+
+
+@router.message(Command("mode"))
+async def cmd_mode(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    args = (command.args or "").split()
+    if len(args) != 2 or args[1] not in ("password", "cookie"):
+        await m.answer("Формат: /mode email password|cookie")
+        return
+    ok = db.update_account(args[0], mode=args[1])
+    await m.answer(("✅ Режим выдачи обновлён: " if ok else "Аккаунт не найден: ") + escape(args[0]))
+
+
+@router.message(Command("removeacc"))
+async def cmd_removeacc(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    email_addr = (command.args or "").strip()
+    ok = db.remove_account(email_addr)
+    await m.answer(("✅ Удалён: " if ok else "Не удалён (нет такого или в аренде): ") + escape(email_addr))
+
+
+@router.message(Command("deliver"))
+async def cmd_deliver(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    oid = (command.args or "").strip().lstrip("#")
+    if not oid:
+        await m.answer("Формат: /deliver ORDER_ID — ручная автовыдача по заказу FunPay.")
+        return
+    order = await asyncio.to_thread(worker.fetch_order, oid)
+    if not order:
+        await m.answer("Не удалось получить заказ с FunPay. Проверьте ID и соединение.")
+        return
+    result = await asyncio.to_thread(engine.on_new_order, order, True)
+    await m.answer(f"Заказ #{escape(oid)}: {escape(result)}")
+
+
+@router.message(Command("end"))
+async def cmd_end(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    oid = (command.args or "").strip().lstrip("#")
+    result = await asyncio.to_thread(engine.admin_end, oid)
+    await m.answer(escape(result))
 
 
 @router.message(Command("code"))
-async def cmd_code(m: Message):
-    await m.answer("Выдача данных для входа отключена.")
-
-
-# ---------------------------------------------------------------- admin cmds
-
-@router.message(Command("addacc", "accounts", "rentals", "stats"))
-async def admin_command(m: Message, command: CommandObject):
-    global pending_input
-    if m.chat.id == m.from_user.id == ADMIN_ID:
-        page = {"addacc": "add", "accounts": "stock", "rentals": "active", "stats": "stats"}[command.command]
-        pending_input = page if page == "add" else None
-        await m.answer(**await screen(page, ADMIN_ID, True))
+async def cmd_code(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    oid = (command.args or "").strip().lstrip("#")
+    result = await asyncio.to_thread(engine.admin_send_code, oid)
+    await m.answer(escape(result))
 
 
 @router.message(F.text)
 async def admin_input(m: Message):
     global pending_input
-    if m.chat.id != ADMIN_ID or m.from_user.id != ADMIN_ID or not pending_input or m.text.startswith("/"):
+    if not is_admin(m) or not pending_input or m.text.startswith("/"):
         return
-    message, page = ledger.save_input(pending_input, m.text)
-    pending_input = None
-    view = await screen(page, ADMIN_ID, True)
-    view["text"] = message + "\n\n" + view["text"]
-    await m.answer(**view)
+    if pending_input == "add":
+        result = await asyncio.to_thread(add_account_line, m.text.strip())
+        pending_input = None
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        await m.answer(result, parse_mode="HTML")
 
 
-sales: list[str] = []
-status = "Ожидаю ответ FunPay."
+# ---------------- фоновые задачи ----------------
 
-
-async def timer_watcher():
+async def rental_watcher():
     while True:
         try:
-            with db.db() as conn:
-                expired = conn.execute("SELECT oid FROM bookings WHERE ends<=? AND notified=0", (time.time(),)).fetchall()
-            for row in expired:
-                await bot.send_message(ADMIN_ID, f"Таймер #{row['oid']} завершён. Проверьте доступ вручную.")
-                with db.db() as conn:
-                    conn.execute("UPDATE bookings SET notified=1 WHERE oid=?", (row["oid"],))
-        except Exception as error:
-            log.warning("Ошибка таймера %s", type(error).__name__)
-        await asyncio.sleep(5)
-
-
-async def funpay_watcher():
-    global sales, status
-    while True:
-        try:
-            orders = await fp.recent_sales()
-            sales = list(orders)
-            pending = ledger.sync(orders)
-            status = f"FunPay доступен. Продаж на странице: {len(sales)}. Проверено в {time.strftime('%H:%M:%S')}."
-            log.info(status)
-            for order in pending:
-                markup = None
-                if orders.get(order):
-                    markup = InlineKeyboardMarkup(inline_keyboard=[[button("Заказ ChatGPT", "order:" + order)]])
-                await bot.send_message(ADMIN_ID, f"Новая продажа FunPay https://funpay.com/orders/{order}/",
-                                       reply_markup=markup,
-                                       disable_web_page_preview=True)
-                with db.db() as conn:
-                    conn.execute("UPDATE sale_alerts SET sent=1 WHERE id=?", (order,))
-        except Exception as error:
-            status = f"Ошибка проверки продаж или доставки уведомлений ({type(error).__name__}). Повтор через {FUNPAY_POLL_INTERVAL} с."
-            log.warning(status)
+            await asyncio.to_thread(engine.tick)
+        except Exception:
+            log.exception("rental_watcher error")
         await asyncio.sleep(FUNPAY_POLL_INTERVAL)
 
 
 async def main():
+    global _loop
     db.init_db()
-    ledger.init()
-    timers = asyncio.create_task(timer_watcher())
-    watcher = asyncio.create_task(funpay_watcher())
-    try:
-        await dp.start_polling(bot, close_bot_session=False)
-    finally:
-        watcher.cancel()
-        timers.cancel()
-        await asyncio.gather(watcher, timers, return_exceptions=True)
-        await fp.close()
-        await bot.session.close()
+    added, updated = engine_mod.import_accounts_file(ACCOUNTS_FILE)
+    log.info("Аккаунты: +%s новых, %s обновлено. Свободно: %s", added, updated, db.free_accounts_count())
+    if not FUNPAY_GOLDEN_KEY:
+        log.error("FUNPAY_GOLDEN_KEY не задан — автовыдача работать не будет. Заполните .env!")
+    _loop = asyncio.get_running_loop()
+    worker.start()
+    if bot is not None:
+        watcher = asyncio.create_task(rental_watcher())
+        try:
+            await dp.start_polling(bot, close_bot_session=False)
+        finally:
+            watcher.cancel()
+            worker.stop()
+            await asyncio.gather(watcher, return_exceptions=True)
+            await bot.session.close()
+    else:
+        log.info("BOT_TOKEN не задан — работаю только на FunPay (без Telegram-панели).")
+        try:
+            while True:
+                await asyncio.to_thread(engine.tick)
+                await asyncio.sleep(FUNPAY_POLL_INTERVAL)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            worker.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

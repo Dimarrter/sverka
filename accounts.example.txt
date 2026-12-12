@@ -1,0 +1,13 @@
+# Список аккаунтов ChatGPT Plus для автовыдачи.
+# Одна строка = один аккаунт. Разделитель — вертикальная черта |
+# Формат: email|пароль_от_chatgpt|пароль_приложения_почты[|imap_host][|session_token]
+#
+# - пароль_приложения_почты: НЕ основной пароль почты, а «пароль приложения»
+#   (mail.ru / yandex / gmail — см. README). Нужен, чтобы бот достал код входа.
+# - imap_host: необязательно, определяется по домену (gmail.com -> imap.gmail.com и т.д.)
+# - session_token: cookie __Secure-next-auth.session-token из вашего браузера,
+#   нужна для автоматического «выйти со всех устройств» после аренды.
+#
+# Примеры (замените на свои данные и сохраните файл как accounts.txt):
+example@gmail.com|MyChatGptPass123|abcd efgh ijkl mnop||
+example@mail.ru|OtherPass456|mailAppPass789|imap.mail.ru|eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0...

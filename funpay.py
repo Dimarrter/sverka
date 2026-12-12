@@ -1,38 +1,142 @@
-"""Чтение продаж FunPay."""
-import aiohttp
-from yarl import URL
+# -*- coding: utf-8 -*-
+"""
+FunPay-воркер на FunPayAPI: слушает заказы и сообщения, отправляет ответы.
+Работает в отдельном потоке (библиотека синхронная). Ядро аренды — engine.RentalEngine.
+"""
+import logging
+import threading
+import time
 
-from ledger import parse_sales
-from config import FUNPAY_GOLDEN_KEY, FUNPAY_TOKEN
+from FunPayAPI import Account, Runner, enums
+
+import db
+from config import (
+    FUNPAY_GOLDEN_KEY, FUNPAY_PROXY, FUNPAY_REQUESTS_DELAY, FUNPAY_USER_AGENT,
+)
+
+log = logging.getLogger("funpay")
 
 
+class FunPayWorker(threading.Thread):
+    def __init__(self, engine, notify_admin):
+        super().__init__(daemon=True, name="funpay-worker")
+        self.engine = engine
+        self.notify_admin = notify_admin
+        self.account: Account | None = None
+        self._stop = threading.Event()
+        self.last_ok = 0.0
+        self.status = "запуск…"
 
-BASE = "https://funpay.com"
-HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"),
-    "Accept": "application/json, text/plain, */*",
-}
+    # ---------------- отправка ----------------
 
+    def send(self, chat_id: int | str, text: str) -> bool:
+        if not chat_id:
+            return False
+        for attempt in range(3):
+            try:
+                if self.account is None:
+                    raise RuntimeError("аккаунт FunPay не инициализирован")
+                self.account.send_message(chat_id, text)
+                return True
+            except Exception as e:
+                log.warning("send_message(%s) попытка %s: %s", chat_id, attempt + 1, e)
+                time.sleep(3 * (attempt + 1))
+        self.notify_admin(f"❗ Не удалось отправить сообщение в чат FunPay {chat_id}. "
+                          f"Текст: {text[:300]}")
+        return False
 
-class FunPayClient:
-    def __init__(self):
-        self._session: aiohttp.ClientSession | None = None
+    def resolve_chat(self, buyer_username: str) -> int:
+        try:
+            chat = self.account.get_chat_by_name(buyer_username, True)
+            if chat:
+                return chat.id
+        except Exception as e:
+            log.warning("resolve_chat(%s): %s", buyer_username, e)
+        return 0
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            cookies = {"golden_key": FUNPAY_GOLDEN_KEY} if FUNPAY_GOLDEN_KEY else {"token": FUNPAY_TOKEN}
-            self._session = aiohttp.ClientSession(headers=HEADERS)
-            self._session.cookie_jar.update_cookies(cookies, response_url=URL(BASE))
-        return self._session
+    def fetch_order(self, order_id: str) -> dict | None:
+        """Полные данные заказа для ручной выдачи /deliver."""
+        try:
+            o = self.account.get_order(order_id)
+            return {
+                "id": o.id,
+                "description": o.short_description or o.full_description or "",
+                "price": o.sum,
+                "buyer_id": o.buyer_id,
+                "buyer_name": o.buyer_username,
+                "amount": 1,
+                "subcategory": o.subcategory.name if o.subcategory else "",
+                "chat_id": self.resolve_chat(o.buyer_username),
+                "status": o.status,
+            }
+        except Exception as e:
+            log.warning("fetch_order(%s): %s", order_id, e)
+            return None
 
-    async def close(self):
-        if self._session and not self._session.closed:
-            await self._session.close()
+    # ---------------- основной цикл ----------------
 
-    async def recent_sales(self):
-        session = await self._get_session()
-        async with session.get(f"{BASE}/orders/trade", timeout=12) as response:
-            response.raise_for_status()
-            page = await response.text()
-        return parse_sales(page)
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                proxy = {"http": FUNPAY_PROXY, "https": FUNPAY_PROXY} if FUNPAY_PROXY else None
+                self.account = Account(FUNPAY_GOLDEN_KEY, user_agent=FUNPAY_USER_AGENT,
+                                       requests_timeout=15, proxy=proxy).get()
+                runner = Runner(self.account)
+                self.status = f"онлайн, продавец {self.account.username}"
+                log.info("FunPay подключён: %s (id %s)", self.account.username, self.account.id)
+                self.notify_admin(f"🤖 FunPay-бот запущен: {self.account.username}. "
+                                  f"Автовыдача включена, свободных аккаунтов: {db.free_accounts_count()}.")
+                for event in runner.listen(requests_delay=FUNPAY_REQUESTS_DELAY):
+                    if self._stop.is_set():
+                        break
+                    self.last_ok = time.time()
+                    try:
+                        self._handle(event)
+                    except Exception:
+                        log.exception("Ошибка обработки события %s", event.type)
+            except Exception as e:
+                self.status = f"ошибка: {type(e).__name__}"
+                log.warning("FunPay-воркер упал: %s. Переподключение через 20 с.", e)
+                self.notify_admin(f"⚠️ FunPay-бот потерял соединение ({type(e).__name__}: {e}). "
+                                  f"Переподключение через 20 с. Проверьте golden_key и User-Agent.")
+                time.sleep(20)
+
+    def _handle(self, event):
+        et = event.type
+        if et is enums.EventTypes.NEW_ORDER:
+            order = event.order
+            if order.status is not enums.OrderStatuses.PAID:
+                return
+            if db.is_order_seen(order.id):
+                return
+            chat_id = self.resolve_chat(order.buyer_username)
+            result = self.engine.on_new_order({
+                "id": order.id,
+                "description": order.description,
+                "price": order.price,
+                "buyer_id": order.buyer_id,
+                "buyer_name": order.buyer_username,
+                "amount": order.amount or 1,
+                "subcategory": order.subcategory_name or "",
+                "chat_id": chat_id,
+            })
+            log.info("Заказ #%s (%s): %s", order.id, order.buyer_username, result)
+            if not chat_id and result.startswith("выдан"):
+                self.notify_admin(f"⚠️ Не нашёл чат с {order.buyer_username} — данные по #{order.id} "
+                                  f"не отправлены. Напишите покупателю первым или выполните /deliver {order.id}")
+        elif et is enums.EventTypes.INITIAL_ORDER:
+            # заказы, существовавшие до запуска: помечаем просмотренными, чтобы не выдать задним числом
+            db.mark_order_seen(event.order.id)
+        elif et is enums.EventTypes.ORDER_STATUS_CHANGED:
+            if event.order.status is enums.OrderStatuses.REFUNDED:
+                self.engine.on_refund(event.order.id)
+        elif et is enums.EventTypes.NEW_MESSAGE:
+            msg = event.message
+            if not msg.text or msg.by_bot:
+                return
+            if msg.author_id in (0, self.account.id):
+                return
+            self.engine.on_message(msg.chat_id, msg.author_id, msg.author or "", msg.text)

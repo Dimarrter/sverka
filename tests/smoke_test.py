@@ -1,0 +1,182 @@
+# -*- coding: utf-8 -*-
+"""Смоук-тест логики аренды без реальных FunPay/OpenAI (всё на заглушках)."""
+import asyncio
+import os
+import sys
+import tempfile
+import time
+
+TMP = tempfile.mkdtemp()
+os.environ["DB_PATH"] = os.path.join(TMP, "test.db")
+os.environ["BOT_TOKEN"] = ""
+os.environ["FUNPAY_GOLDEN_KEY"] = "dummy"
+os.environ["ACCOUNTS_FILE"] = os.path.join(TMP, "accounts.txt")
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import db  # noqa: E402
+import engine as em  # noqa: E402
+import mailer  # noqa: E402
+import openai_auth as oa  # noqa: E402
+
+sent = []          # (chat_id, text)
+admin_msgs = []
+
+
+def send_funpay(chat_id, text):
+    sent.append((chat_id, text))
+    return True
+
+
+def notify_admin(text):
+    admin_msgs.append(text)
+
+
+def last_text():
+    return sent[-1][1]
+
+
+ok = 0
+
+
+def check(name, cond):
+    global ok
+    assert cond, "FAIL: " + name
+    ok += 1
+    print("ok -", name)
+
+
+# --- парсинг длительности ---
+check("parse 5 часов", em.parse_hours("✦ ChatGPT Plus • Аренда на 5 часов ⏳ , Аренда, Plus") == 5)
+check("parse 1 час", em.parse_hours("ChatGPT Plus аренда 1 час") == 1)
+check("parse amount x2", em.parse_hours("Аренда на 2 часа", amount=2) == 4)
+check("parse unknown", em.parse_hours("ChatGPT Plus аренда") is None)
+check("rental lot yes", em.is_rental_lot("✦ ChatGPT Plus • Аренда на 3 часа", "Аренда"))
+check("rental lot no (CS2)", not em.is_rental_lot("CS2 PRIME пустой инвентарь", "CS2"))
+
+# --- импорт аккаунтов ---
+with open(os.environ["ACCOUNTS_FILE"], "w", encoding="utf-8") as f:
+    f.write("# comment\nacc1@gmail.com|pass1|mailpass1||tok1\nacc2@mail.ru|pass2|mailpass2\n")
+db.init_db()
+added, updated = em.RentalEngine.import_accounts_file(os.environ["ACCOUNTS_FILE"])
+check("import 2 accounts", added == 2 and updated == 0)
+check("free count 2", db.free_accounts_count() == 2)
+
+eng = em.RentalEngine(notify_admin, send_funpay)
+
+# --- выдача ---
+order1 = {"id": "AAA111", "description": "✦ ChatGPT Plus • Аренда на 3 часа ⏳ , Аренда, Plus",
+          "price": 210, "buyer_id": 101, "buyer_name": "BuyerOne", "amount": 1,
+          "subcategory": "Аренда", "chat_id": 5001}
+res = eng.on_new_order(order1)
+check("delivery ok", res.startswith("выдан"))
+check("delivery text has creds", "acc1@gmail.com" in last_text() and "pass1" in last_text())
+check("delivery text one-time code", "ОДИН раз" in last_text())
+r1 = db.rental_by_order("AAA111")
+check("rental 3h", abs(r1["ends_at"] - r1["started_at"] - 3 * 3600) < 2)
+check("account busy", db.free_accounts_count() == 1)
+check("double delivery blocked", eng.on_new_order(order1) == "заказ уже обработан")
+
+# --- продление тем же покупателем ---
+order_ext = dict(order1, id="AAA222", description="ChatGPT Plus • Аренда на 1 час")
+res = eng.on_new_order(order_ext)
+check("extension", res == "продлено")
+r1b = db.rental_by_order("AAA111")
+check("extended +1h", abs(r1b["ends_at"] - r1["ends_at"] - 3600) < 2)
+check("extension text", "продлена" in last_text())
+
+# --- одноразовый код ---
+mailer.fetch_openai_mail = lambda *a, **k: {"kind": "login", "code": "123456", "subject": "code", "error": ""}
+eng.on_message(5001, 101, "BuyerOne", "код")
+check("code sent", "123456" in last_text())
+check("code flag", db.rental_by_order("AAA111")["code_sent"] == 1)
+eng.on_message(5001, 101, "BuyerOne", "!код")
+check("code refused 2nd", "уже выдавался" in last_text())
+eng.on_message(5001, 999, "Stranger", "код")
+check("stranger ignored", "уже выдавался" in last_text())  # новых сообщений нет
+eng.on_message(5001, 101, "BuyerOne", "время")
+check("time cmd", "осталось" in last_text())
+eng.on_message(5001, 101, "BuyerOne", "помощь")
+check("help cmd", "Команды" in last_text())
+
+# --- попытка сброса пароля ---
+mailer.fetch_openai_mail = lambda *a, **k: {"kind": "reset", "code": "", "subject": "Reset your password", "error": ""}
+db.reset_code_flag(r1["id"])
+eng.on_message(5001, 101, "BuyerOne", "код")
+check("reset alert admin", any("СБРОСЕ ПАРОЛЯ" in m for m in admin_msgs))
+check("reset not forwarded", "Смена данных аккаунта запрещена" in last_text())
+
+# --- завершение по таймеру с отзывом сессий ---
+async def fake_revoke(token):
+    return True, "fake logout ok"
+oa.revoke_all_sessions = fake_revoke
+with db.db() as c:
+    c.execute("UPDATE rentals SET ends_at=? WHERE funpay_order_id=?", (time.time() - 1, "AAA111"))
+eng.tick()
+check("expired msg", "окончена" in last_text() and "отозван" in last_text())
+r1c = db.rental_by_order("AAA111")
+check("rental inactive", r1c["active"] == 0 and r1c["kick_ok"] == 1)
+check("account freed", db.free_accounts_count() == 2)
+check("token refresh reminder", any("обновите токен" in m for m in admin_msgs))
+
+# --- предупреждение перед концом ---
+order2 = dict(order1, id="BBB111", buyer_id=202, buyer_name="BuyerTwo", chat_id=5002,
+              description="ChatGPT Plus • Аренда на 1 час")
+eng.on_new_order(order2)
+with db.db() as c:
+    c.execute("UPDATE rentals SET ends_at=? WHERE funpay_order_id=?", (time.time() + 330, "BBB111"))
+eng.tick()
+check("warn sent", "осталось ~5 мин" in last_text())
+check("warn once", db.rental_by_order("BBB111")["warned"] == 1)
+
+# --- возврат ---
+eng.on_refund("BBB111")
+check("refund msg", "возврат" in last_text().lower())
+check("refund ended", db.rental_by_order("BBB111")["active"] == 0)
+
+# --- нет свободных аккаунтов ---
+eng.on_new_order(dict(order1, id="CCC111", buyer_id=303, buyer_name="B3", chat_id=5003))
+eng.on_new_order(dict(order1, id="CCC222", buyer_id=404, buyer_name="B4", chat_id=5004))
+check("both busy", db.free_accounts_count() == 0)
+eng.on_new_order(dict(order1, id="CCC333", buyer_id=505, buyer_name="B5", chat_id=5005))
+check("no accounts text", "заняты" in last_text())
+check("no accounts alert", any("Нет свободных аккаунтов" in m for m in admin_msgs))
+
+# --- нераспознанная длительность ---
+eng.on_new_order(dict(order1, id="DDD111", buyer_id=606, buyer_name="B6", chat_id=5006,
+                      description="ChatGPT Plus аренда"))
+check("unknown hours alert", any("не распознал длительность" in m for m in admin_msgs))
+
+# --- админское завершение ---
+res = eng.admin_end("CCC111")
+check("admin end", "завершена" in res)
+
+# --- миграция старой БД ---
+old = os.path.join(TMP, "old.db")
+import sqlite3
+c = sqlite3.connect(old)
+c.executescript("""
+CREATE TABLE accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL,
+ password TEXT DEFAULT '', session_token TEXT DEFAULT '', note TEXT DEFAULT '');
+CREATE TABLE rentals(id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL,
+ account_id INTEGER NOT NULL, funpay_order_id TEXT DEFAULT '', started_at REAL NOT NULL,
+ ends_at REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1, code TEXT DEFAULT '');
+INSERT INTO accounts(email,password) VALUES('old@mail.ru','oldpass');
+INSERT INTO rentals(tg_id,account_id,started_at,ends_at) VALUES(1,1,0,0);
+""")
+c.commit(); c.close()
+import config
+config.DB_PATH = old
+db.DB_PATH = old
+db.init_db()
+accs = db.list_accounts()
+check("migration accounts", accs and accs[0]["mail_password"] == "" and accs[0]["enabled"] == 1)
+with db.db() as c:
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+check("migration rentals_legacy", "rentals_legacy" in tables)
+check("migration new rentals works", db.create_rental(1, 1, "x", "ZZZ", 1, 1) > 0)
+
+# --- тексты без HTML для FunPay ---
+check("funpay texts plain", "<" not in oa.delivery_text_password("X", "e@mail", "p", 3, "18:00 МСК"))
+
+print(f"\nALL {ok} CHECKS PASSED")
