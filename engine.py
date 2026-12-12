@@ -577,10 +577,12 @@ class RentalEngine:
                     "Active sessions → Log out all (или смените пароль аккаунта). "
                     "Если смена пароля уже была — восстановите доступ через почту и выполните "
                     "/rotate &lt;email&gt; &lt;новый пароль&gt;.")
-        code_state = {
-            "totp": "выдан покупателю один раз (2FA-код)",
-            "email": "выдан покупателю один раз (код из письма)",
-        }.get(rental.get("code_source") or "", "не выдавался")
+        code_state = "не выдавался"
+        if rental.get("code_sent"):
+            code_state = {
+                "totp": "выдан покупателю один раз (2FA-код)",
+                "email": "выдан покупателю один раз (код из письма)",
+            }.get(rental.get("code_source") or "", "выдан покупателю один раз")
         msg += f"\nКод входа: {code_state}."
         if account and (account.get("totp_secret") or "").strip():
             msg += ("\n🔐 Аккаунт защищён 2FA: повторно код не выдаётся, поэтому войти заново "

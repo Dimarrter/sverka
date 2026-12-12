@@ -366,4 +366,212 @@ db.add_pending_order("REF1", dict(qorder, id="REF1", status="REFUNDED"), "no_acc
 eng_q.retry_pending(force_now=True)
 check("queue cleaned non-rental/refund", db.pending_count() == 1)
 
+# =====================================================================
+#  2FA (TOTP): аккаунты формата email|пароль_от_chatgpt|ключ_для_2fa.cn
+# =====================================================================
+import totp as tt  # noqa: E402
+
+SEC = "JBSWY3DPEHPK3PXP"          # тестовый ключ 2FA — такой же показывает 2fa.cn
+RFC_SEC = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # ASCII "12345678901234567890" из RFC 6238
+
+# --- сам алгоритм: векторы RFC 6238 ---
+check("rfc6238 vectors", all(
+    tt.code_at(RFC_SEC, t, digits=8) == want for t, want in (
+        (59, "94287082"), (1111111109, "07081804"), (1111111111, "14050471"),
+        (1234567890, "89005924"), (2000000000, "69279037"))))
+check("code is 6 digits by default", len(tt.code_at(SEC)) == 6 and tt.code_at(SEC).isdigit())
+check("seconds_left in window", 1 <= tt.seconds_left() <= 30)
+
+# --- сверка с pyotp, если он стоит (в прод-зависимостях его нет — код считается на stdlib) ---
+try:
+    import pyotp as _pyotp
+except ImportError:
+    _pyotp = None
+if _pyotp is not None:
+    check("matches pyotp", all(_pyotp.TOTP(SEC).at(int(t)) == tt.code_at(SEC, t)
+                               for t in (1700000000, 1750000000, 1800000000, time.time())))
+else:
+    print("-- pyotp не установлен, сверка с эталоном пропущена")
+
+# --- нормализация и распознавание ключа ---
+check("normalize otpauth url", tt.normalize_secret(
+    "otpauth://totp/OpenAI:a@b.com?secret=jbswy3dpehpk3pxp&issuer=OpenAI") == SEC)
+check("normalize spaces/lower", tt.normalize_secret(" jbsw y3dp ehpk 3pxp ") == SEC)
+check("normalize garbage", tt.normalize_secret("пароль с пробелами") == "")
+check("valid secret", tt.is_valid_secret(SEC) and not tt.is_valid_secret("ABC"))
+check("detect uppercase secret", tt.looks_like_totp(SEC))
+check("detect otpauth url", tt.looks_like_totp("otpauth://totp/x?secret=" + SEC))
+check("detect gmail app password", not tt.looks_like_totp("abcd efgh ijkl mnop"))
+check("detect mail password", not tt.looks_like_totp("mailAppPass789"))
+check("detect short token", not tt.looks_like_totp("tok1"))
+check("prefix 2fa wins", tt.looks_like_totp("2fa:" + SEC))
+check("prefix mail wins", not tt.looks_like_totp("mail:" + SEC))
+_codes = {tt.code_at(SEC, time.time() + s * 30) for s in (-1, 0, 1)}
+_wrong = next(c for c in ("000000", "000001", "123456") if c not in _codes)
+check("verify good code", tt.verify(SEC, tt.code_at(SEC)))
+check("verify bad code", not tt.verify(SEC, _wrong))
+check("describe masks secret", "JBSW…" in tt.describe(SEC) and SEC not in tt.describe(SEC))
+
+# --- ожидание нового окна, чтобы код не протух у покупателя ---
+_slept = []
+_real_sleep = time.sleep
+tt.time.sleep = lambda s: _slept.append(s)
+try:
+    tt.fresh_code(SEC, min_remaining=tt.seconds_left() + 5, max_wait=12)
+    check("fresh_code waits new window", len(_slept) == 1 and 4.9 <= _slept[0] <= 5.2)
+    _slept.clear()
+    tt.fresh_code(SEC, min_remaining=tt.seconds_left() + 40, max_wait=12)
+    check("fresh_code no endless wait", not _slept)
+    _slept.clear()
+    tt.fresh_code(SEC, min_remaining=0, max_wait=12)
+    check("fresh_code no wait when asked", not _slept)
+finally:
+    tt.time.sleep = _real_sleep
+
+# --- разбор строк аккаунтов ---
+p = em.parse_account_line("two@x.com|Passw0rd|" + SEC)
+check("parse 2fa format", p and p["totp_secret"] == SEC and p["password"] == "Passw0rd"
+      and p["mail_password"] == "")
+p = em.parse_account_line("old@x.com|pw|mailpass|imap.mail.ru|eyJhbGciOiJkaXIi.fake")
+check("parse legacy 5 fields", p["mail_password"] == "mailpass" and p["imap_host"] == "imap.mail.ru"
+      and p["session_token"].startswith("eyJ") and p["totp_secret"] == "")
+p = em.parse_account_line("ph@x.com|pw|mailpass||tok1")
+check("parse empty imap placeholder", p["session_token"] == "tok1" and p["imap_host"] == "")
+p = em.parse_account_line("mix@x.com|pw|2fa:" + SEC + "|mailpass|imap.yandex.ru|tok2")
+check("parse mixed prefixes", p["totp_secret"] == SEC and p["mail_password"] == "mailpass"
+      and p["imap_host"] == "imap.yandex.ru" and p["session_token"] == "tok2")
+p = em.parse_account_line("c@x.com||cookie|token:abc123")
+check("parse cookie mode", p["mode"] == "cookie" and p["session_token"] == "abc123")
+check("parse garbage line", em.parse_account_line("кривая строка") is None)
+check("parse needs password field", em.parse_account_line("only@mail") is None)
+check("summary shows 2fa", "2FA-ключ ✓" in em.account_summary(em.parse_account_line("s@x.com|pw|" + SEC)))
+check("summary warns no code way",
+      "код входа выдать не смогу" in em.account_summary(em.parse_account_line("n@x.com|pw")))
+
+# --- выдача аренды 2FA-аккаунта и одноразовый код ---
+config.DB_PATH = os.path.join(TMP, "totp.db")
+db.DB_PATH = config.DB_PATH
+db.init_db()
+details = []
+em.add_accounts_text("gpt2fa@x.com|Passw0rd!|" + SEC + "|token:eyJhbGciOiJkaXIi.fake", details)
+em.add_accounts_text("nosec@x.com|pw|mailpass", details)
+acc = db.account_by_email("gpt2fa@x.com")
+check("totp saved", acc["totp_secret"] == SEC and acc["session_token"].startswith("eyJ"))
+check("add details reported", any("2FA-ключ ✓" in d for d in details))
+check("two accounts free", db.free_accounts_count() == 2)
+
+eng_t = em.RentalEngine(notify_admin, send_funpay)
+order_t = {"id": "TFA1", "description": "ChatGPT Plus • Аренда на 2 часа", "price": 140,
+           "buyer_id": 2101, "buyer_name": "CodexBuyer", "amount": 1,
+           "subcategory": "Аренда", "chat_id": 9501}
+check("2fa delivery", eng_t.on_new_order(order_t).startswith("выдан"))
+check("2fa delivery has creds", "gpt2fa@x.com" in last_text() and "Passw0rd!" in last_text())
+check("2fa delivery mentions codex", "codex" in last_text().lower())
+check("2fa delivery one-time code", "ОДИН раз" in last_text())
+check("admin told code is 2fa", any("Код 2FA выдам покупателю один раз" in m for m in admin_msgs))
+
+imap_calls = []
+
+
+def imap_should_not_be_called(*a, **k):
+    imap_calls.append(a)
+    return {"kind": None, "code": "", "subject": "", "error": "IMAP не должен вызываться"}
+
+
+mailer.fetch_openai_mail = imap_should_not_be_called
+_orig_fresh = tt.fresh_code
+tt.fresh_code = lambda secret, min_remaining=0, max_wait=0: (tt.code_at(secret), tt.seconds_left())
+_expected = tt.code_at(SEC)
+eng_t.on_message(9501, 2101, "CodexBuyer", "код")
+check("totp code sent", _expected in last_text() or tt.code_at(SEC) in last_text())
+check("totp code says seconds left", "сек" in last_text())
+check("totp code says once", "единственная выдача" in last_text())
+check("totp code without IMAP", not imap_calls)
+r_t = db.rental_by_order("TFA1")
+check("code marked totp", r_t["code_sent"] == 1 and r_t["code_source"] == "totp")
+check("admin notified once-only", any("Повторно не выдаётся" in m for m in admin_msgs))
+eng_t.on_message(9501, 2101, "CodexBuyer", "код")
+check("totp code refused 2nd", "уже выдавался" in last_text())
+eng_t.on_message(9501, 4242, "Stranger", "код")
+check("stranger gets nothing new", "уже выдавался" in last_text())
+check("admin override resend", "отправлен" in eng_t.admin_send_code("TFA1"))
+
+# --- если FunPay не принял сообщение, код не считается выданным ---
+eng_t.send_funpay = send_fail
+db.reset_code_flag(r_t["id"])
+_before = len(admin_msgs)
+eng_t.on_message(9501, 2101, "CodexBuyer", "код")
+check("totp flag stays 0 on fail", db.rental_by_order("TFA1")["code_sent"] == 0)
+check("totp fail hint /code", any("/code TFA1" in m for m in admin_msgs[_before:]))
+eng_t.send_funpay = send_funpay
+_expected = tt.code_at(SEC)
+eng_t.on_message(9501, 2101, "CodexBuyer", "код")
+check("totp code delivered on retry",
+      (_expected in last_text() or tt.code_at(SEC) in last_text())
+      and db.rental_by_order("TFA1")["code_sent"] == 1)
+
+# --- битый ключ: честный отказ, а не выдуманный код ---
+db.update_account("gpt2fa@x.com", totp_secret="не-ключ")
+db.reset_code_flag(db.rental_by_order("TFA1")["id"])
+_before = len(admin_msgs)
+eng_t.on_message(9501, 2101, "CodexBuyer", "код")
+check("broken secret honest", "не настроена" in last_text())
+check("broken secret admin hint", any("/totp gpt2fa@x.com" in m for m in admin_msgs[_before:]))
+db.update_account("gpt2fa@x.com", totp_secret=SEC)
+db.reset_code_flag(db.rental_by_order("TFA1")["id"])
+eng_t.on_message(9501, 2101, "CodexBuyer", "код")
+check("totp code after secret fix", db.rental_by_order("TFA1")["code_sent"] == 1)
+
+# --- аккаунт вообще без способа выдать код ---
+db.update_account("gpt2fa@x.com", enabled=0)
+db.update_account("nosec@x.com", enabled=0)
+em.add_accounts_text("nocode@x.com|pw")
+r_no = em.RentalEngine(notify_admin, send_funpay)
+_before = len(admin_msgs)
+r_no.on_new_order(dict(order_t, id="TFA2", buyer_id=2102, buyer_name="NoCode", chat_id=9502))
+check("no-code way warned at delivery", any("Код входа выдать не смогу" in m for m in admin_msgs[_before:]))
+_before = len(admin_msgs)
+r_no.on_message(9502, 2102, "NoCode", "код")
+check("no-code way honest to buyer", "не настроена" in last_text())
+check("no-code way admin alert", any("не задан ни 2FA-ключ" in m for m in admin_msgs[_before:]))
+db.update_account("gpt2fa@x.com", enabled=1)
+db.update_account("nosec@x.com", enabled=1)
+
+# --- /totp: показать код, проверить ключ ---
+out = eng_t.admin_totp("gpt2fa@x.com")
+check("admin_totp shows code",
+      (tt.code_at(SEC) in out or tt.code_at(SEC, time.time() - 30) in out) and "~" in out)
+check("admin_totp verify good", "рабочий" in eng_t.admin_totp("gpt2fa@x.com", tt.code_at(SEC)))
+check("admin_totp verify bad", "не подошёл" in eng_t.admin_totp("gpt2fa@x.com", _wrong))
+check("admin_totp unknown email", "не найден" in eng_t.admin_totp("nope@x.com"))
+check("admin_totp no secret", "нет 2FA-ключа" in eng_t.admin_totp("nosec@x.com"))
+tt.fresh_code = _orig_fresh
+
+# --- конец аренды: сессии отозваны, отчёт честный ---
+revoked = []
+
+
+async def revoke_totp(token):
+    revoked.append(token)
+    return True, "logout all ok"
+
+
+oa.revoke_all_sessions = revoke_totp
+with db.db() as c:
+    c.execute("UPDATE rentals SET ends_at=? WHERE funpay_order_id=?", (time.time() - 1, "TFA1"))
+_before = len(admin_msgs)
+eng_t.tick()
+check("2fa rental ended msg", "окончена" in last_text() and "отозван" in last_text())
+check("2fa session revoked", revoked and revoked[0].startswith("eyJ"))
+check("2fa token cleared", db.account_by_email("gpt2fa@x.com")["session_token"] == "")
+check("2fa report code source", any("2FA-код" in m for m in admin_msgs[_before:]))
+check("2fa report protection", any("Аккаунт защищён 2FA" in m for m in admin_msgs[_before:]))
+check("2fa account free again", db.free_accounts_count() == 2)
+check("2fa stats", db.stats()["codes_totp"] >= 1 and db.stats()["totp_accounts"] == 1)
+
+# --- тексты для FunPay остаются без HTML-разметки ---
+check("totp texts plain", "<" not in oa.code_text_totp("X", "123456", 28)
+      and "<" not in oa.delivery_text_password("X", "e@m", "p", 2, "18:00 МСК", code_mode="totp"))
+check("help mentions codex", "codex" in oa.help_text("X", "18:00 МСК").lower())
+
 print(f"\nALL {ok} CHECKS PASSED")
