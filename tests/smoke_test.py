@@ -107,6 +107,7 @@ check("reset alert admin", any("СБРОСЕ ПАРОЛЯ" in m for m in admin_m
 check("reset not forwarded", "Смена данных аккаунта запрещена" in last_text())
 
 # --- завершение по таймеру с отзывом сессий ---
+orig_revoke = oa.revoke_all_sessions
 async def fake_revoke(token):
     return True, "fake logout ok"
 oa.revoke_all_sessions = fake_revoke
@@ -118,6 +119,7 @@ r1c = db.rental_by_order("AAA111")
 check("rental inactive", r1c["active"] == 0 and r1c["kick_ok"] == 1)
 check("account freed", db.free_accounts_count() == 2)
 check("token refresh reminder", any("обновите токен" in m for m in admin_msgs))
+check("token cleared after kick", db.account_by_email("acc1@gmail.com")["session_token"] == "")
 
 # --- предупреждение перед концом ---
 order2 = dict(order1, id="BBB111", buyer_id=202, buyer_name="BuyerTwo", chat_id=5002,
@@ -178,5 +180,65 @@ check("migration new rentals works", db.create_rental(1, 1, "x", "ZZZ", 1, 1) > 
 
 # --- тексты без HTML для FunPay ---
 check("funpay texts plain", "<" not in oa.delivery_text_password("X", "e@mail", "p", 3, "18:00 МСК"))
+
+# --- многострочное добавление аккаунтов ---
+added, updated, skipped = em.add_accounts_text(
+    "# коммент\nmulti1@x.com|pw1|mp1\nкривая строка\nmulti2@y.com|pw2|mp2|imap.yandex.ru|tok2")
+check("multiline add", added == 2 and skipped == 1)
+check("multiline fields", db.account_by_email("multi2@y.com")["session_token"] == "tok2")
+
+# --- очередь заказов: нет аккаунтов -> автоотдача после добавления ---
+config.DB_PATH = os.path.join(TMP, "pending.db")
+db.DB_PATH = config.DB_PATH
+db.init_db()
+eng2 = em.RentalEngine(notify_admin, send_funpay, resolve_chat=lambda name: 0)
+porder = {"id": "PEND1", "description": "ChatGPT Plus • Аренда на 2 часа", "price": 140,
+          "buyer_id": 901, "buyer_name": "PendingBuyer", "amount": 1,
+          "subcategory": "Аренда", "chat_id": 7001}
+res = eng2.on_new_order(porder)
+check("pending when no accounts", res == "нет свободных аккаунтов" and db.pending_count() == 1)
+check("pending no-accounts text", "заняты" in last_text())
+em.add_accounts_text("pend@x.com|pw|mp||tok")
+delivered = eng2.retry_pending(force_now=True)
+check("pending auto delivered", delivered == ["PEND1"])
+check("pending rental created", db.rental_by_order("PEND1") is not None)
+check("pending queue empty", db.pending_count() == 0)
+
+# --- нет чата с покупателем -> тоже в очередь ---
+porder2 = dict(porder, id="PEND2", buyer_id=902, buyer_name="Ghost", chat_id=0)
+res = eng2.on_new_order(porder2)
+check("pending when no chat", res == "не найден чат с покупателем" and db.pending_count() == 1)
+db.remove_pending_order("PEND2")
+
+# --- аккаунт без пароля не выдаётся ---
+db.add_account("empty@x.com", "", "", "", "")
+check("empty password not free", db.free_accounts_count() == 0)
+
+# --- /rotate: новый пароль + сброс токена + включение ---
+rotated = db.update_account("empty@x.com", password="newpass", session_token="", enabled=1)
+acc = db.account_by_email("empty@x.com")
+check("rotate updates", rotated and acc["password"] == "newpass" and acc["session_token"] == "")
+
+# --- мёртвый session-token не считается успешным отзывом ---
+oa.revoke_all_sessions = orig_revoke
+async def dead_session(session, token):
+    return False, "empty session"
+oa._session_alive = dead_session
+ok2, detail2 = asyncio.run(oa.revoke_all_sessions("dead-token"))
+check("dead token not success", ok2 is False and "недействителен" in detail2)
+
+# --- cookie: голое значение и готовая строка ---
+check("cookie wrap", oa._cookie_header("abc") == "__Secure-next-auth.session-token=abc")
+check("cookie raw", oa._cookie_header(
+    "__Secure-next-auth.session-token.0=a; __Secure-next-auth.session-token.1=b"
+).startswith("__Secure-next-auth.session-token.0"))
+
+# --- проверка почты на смену пароля во время аренды ---
+mailer.fetch_openai_mail = lambda *a, **k: {
+    "kind": "reset", "code": "", "subject": "Your password was changed", "error": ""}
+before = len(admin_msgs)
+eng2._last_security_check = 0
+eng2.security_tick()
+check("security alert", any("password was changed" in m.lower() for m in admin_msgs[before:]))
 
 print(f"\nALL {ok} CHECKS PASSED")

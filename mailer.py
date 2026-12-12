@@ -41,7 +41,11 @@ IMAP_HOSTS = {
 
 CODE_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 RESET_WORDS = ("reset your password", "password reset", "reset password",
-               "сброс пароля", "сбросить пароль", "восстановление пароля", "смена пароля")
+               "password changed", "password was changed", "password has been changed",
+               "change your password", "change of password",
+               "сброс пароля", "сбросить пароль", "восстановление пароля", "смена пароля",
+               "пароль изменен", "пароль изменён", "пароль был изменен", "пароль был изменён",
+               "пароль успешно изменен", "пароль успешно изменён")
 LOGIN_WORDS = ("login code", "verification code", "verify your email", "your code",
                "код для входа", "код подтверждения", "проверочный код", "your chatgpt code",
                "sign-in code", "one-time code")

@@ -63,7 +63,8 @@ def notify_admin(text_html: str):
 
 
 worker = FunPayWorker(engine=None, notify_admin=notify_admin)  # engine подставим ниже
-engine = engine_mod.RentalEngine(notify_admin=notify_admin, send_funpay=worker.send)
+engine = engine_mod.RentalEngine(notify_admin=notify_admin, send_funpay=worker.send,
+                                 resolve_chat=worker.resolve_chat)
 worker.engine = engine
 
 pending_input = None
@@ -186,10 +187,12 @@ async def screen(page, user, admin):
                 line += f" · #{busy} до {engine_mod.fmt_ends(a['busy_until'])}"
             text += "\n" + line
         text += ("\n\nДобавление: /addacc email|пароль|пароль_приложения_почты"
-                 "\nили строками в accounts.txt и /import. Токен для отзыва: /token email token")
+                 "\n(можно вставить несколько строк сразу)."
+                 "\nИли строками в accounts.txt и /import. Токен для отзыва: /token email token"
+                 "\nПосле аренды смените пароль: /rotate email новый_пароль")
         rows = [[button("＋ Добавить", "add"), button("Обновить", "stock")], [button("Импорт accounts.txt", "import")]]
     elif page == "add" and admin:
-        text = ("<b>＋ Добавление аккаунта</b>\n\nПришлите одной строкой:\n"
+        text = ("<b>＋ Добавление аккаунта</b>\n\nМожно вставить сразу список — один аккаунт в строке:\n"
                 "<code>email|пароль|пароль_приложения_почты</code>\n"
                 "опционально: <code>|imap_host|session_token</code>\n\n"
                 "Пароль приложения почты нужен для одноразовой выдачи кода входа. "
@@ -221,12 +224,16 @@ async def screen(page, user, admin):
         text = (f"<b>📡 Связь с FunPay</b>\n\nСтатус: {escape(worker.status)}\n"
                 f"Последний успешный цикл: {last}\n"
                 f"Свободных аккаунтов: {db.free_accounts_count()}\n"
+                f"Заказов в очереди на выдачу: {db.pending_count()}\n"
                 f"Проверка истёкших аренд каждые {FUNPAY_POLL_INTERVAL} с, "
                 f"предупреждение за {WARN_BEFORE_MINUTES} мин.")
         rows = [[button("Обновить", "health")]]
     elif page == "import" and admin:
         added, updated = engine_mod.import_accounts_file(ACCOUNTS_FILE)
-        text = f"<b>Импорт accounts.txt</b>\nДобавлено: {added}, обновлено: {updated}."
+        delivered = await asyncio.to_thread(engine.retry_pending, True)
+        text = (f"<b>Импорт accounts.txt</b>\nДобавлено: {added}, обновлено: {updated}.")
+        if delivered:
+            text += f"\nАвтовыдача из очереди: {', '.join('#' + o for o in delivered)}."
         rows = [[button("‹ Аккаунты", "stock")]]
     else:
         text = "Раздел недоступен."
@@ -290,29 +297,24 @@ async def admin_command(m: Message, command: CommandObject):
             pending_input = "add"
             await m.answer(**await screen("add", ADMIN_ID, True))
             return
-        result = await asyncio.to_thread(add_account_line, args)
+        added, updated, skipped = await asyncio.to_thread(engine_mod.add_accounts_text, args)
         try:
             await m.delete()  # убираем сообщение с паролями
         except Exception:
             pass
+        result = f"✅ Аккаунты: добавлено {added}, обновлено {updated}"
+        if skipped:
+            result += f", пропущено {skipped}"
+        if added:
+            delivered = await asyncio.to_thread(engine.retry_pending, True)
+            if delivered:
+                result += f". Автовыдача из очереди: {', '.join('#' + o for o in delivered)}"
         await m.answer(result, parse_mode="HTML")
         return
     pending_input = None
     page = {"accounts": "stock", "rentals": "active", "stats": "stats",
             "import": "import", "health": "health"}[cmd]
     await m.answer(**await screen(page, ADMIN_ID, True))
-
-
-def add_account_line(line: str) -> str:
-    parts = [p.strip() for p in line.split("|")]
-    if len(parts) < 2 or "@" not in parts[0]:
-        return "Формат: <code>email|пароль|пароль_приложения_почты[|imap_host][|session_token]</code>"
-    email_addr, password = parts[0], parts[1]
-    mail_password = parts[2] if len(parts) > 2 else ""
-    imap_host = parts[3] if len(parts) > 3 else ""
-    session_token = parts[4] if len(parts) > 4 else ""
-    created = db.add_account(email_addr, password, mail_password, imap_host, session_token)
-    return ("✅ Аккаунт добавлен: " if created else "🔁 Аккаунт обновлён: ") + escape(email_addr)
 
 
 @router.message(Command("token"))
@@ -329,6 +331,30 @@ async def cmd_token(m: Message, command: CommandObject):
     except Exception:
         pass
     await m.answer(("✅ Токен обновлён: " if ok else "Аккаунт не найден: ") + escape(args[0]))
+
+
+@router.message(Command("rotate"))
+async def cmd_rotate(m: Message, command: CommandObject):
+    """Смена пароля аккаунта после аренды: новый пароль + сброс мёртвого токена + включение аккаунта."""
+    if not is_admin(m):
+        return
+    args = (command.args or "").split(None, 1)
+    if len(args) != 2:
+        await m.answer("Формат: /rotate email новый_пароль — обновить пароль аккаунта и снова "
+                       "включить его в выдачу. Используйте после каждой аренды, если покупатель "
+                       "мог сменить пароль.")
+        return
+    email_addr, new_password = args[0].strip(), args[1].strip()
+    ok = db.update_account(email_addr, password=new_password, session_token="", enabled=1, note="")
+    try:
+        await m.delete()
+    except Exception:
+        pass
+    if ok:
+        await m.answer(f"✅ Пароль обновлён, аккаунт снова в выдаче: {escape(email_addr)}.\n"
+                       f"Не забудьте также обновить session-token: /token {escape(email_addr)} <token>")
+    else:
+        await m.answer("Аккаунт не найден: " + escape(email_addr))
 
 
 @router.message(Command("mode"))
@@ -392,12 +418,19 @@ async def admin_input(m: Message):
     if not is_admin(m) or not pending_input or m.text.startswith("/"):
         return
     if pending_input == "add":
-        result = await asyncio.to_thread(add_account_line, m.text.strip())
+        added, updated, skipped = await asyncio.to_thread(engine_mod.add_accounts_text, m.text.strip())
         pending_input = None
         try:
             await m.delete()
         except Exception:
             pass
+        result = f"✅ Аккаунты: добавлено {added}, обновлено {updated}"
+        if skipped:
+            result += f", пропущено {skipped}"
+        if added:
+            delivered = await asyncio.to_thread(engine.retry_pending, True)
+            if delivered:
+                result += f". Автовыдача из очереди: {', '.join('#' + o for o in delivered)}"
         await m.answer(result, parse_mode="HTML")
 
 

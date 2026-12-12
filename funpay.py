@@ -6,6 +6,8 @@ FunPay-воркер на FunPayAPI: слушает заказы и сообще�
 import logging
 import threading
 import time
+from datetime import datetime
+from html import escape
 
 from FunPayAPI import Account, Runner, enums
 
@@ -13,6 +15,7 @@ import db
 from config import (
     FUNPAY_GOLDEN_KEY, FUNPAY_PROXY, FUNPAY_REQUESTS_DELAY, FUNPAY_USER_AGENT,
 )
+from engine import is_rental_lot
 
 log = logging.getLogger("funpay")
 
@@ -124,12 +127,25 @@ class FunPayWorker(threading.Thread):
                 "chat_id": chat_id,
             })
             log.info("Заказ #%s (%s): %s", order.id, order.buyer_username, result)
-            if not chat_id and result.startswith("выдан"):
-                self.notify_admin(f"⚠️ Не нашёл чат с {order.buyer_username} — данные по #{order.id} "
-                                  f"не отправлены. Напишите покупателю первым или выполните /deliver {order.id}")
         elif et is enums.EventTypes.INITIAL_ORDER:
-            # заказы, существовавшие до запуска: помечаем просмотренными, чтобы не выдать задним числом
-            db.mark_order_seen(event.order.id)
+            # заказы, существовавшие до запуска: помечаем просмотренными, чтобы не выдать задним числом,
+            # но оплаченный арендный заказ без выдачи показываем админу
+            order = event.order
+            db.mark_order_seen(order.id)
+            try:
+                if (order.status is enums.OrderStatuses.PAID
+                        and is_rental_lot(order.description or "", order.subcategory_name or "")
+                        and not db.rental_by_order(order.id)):
+                    age = 1e9
+                    if order.date is not None:
+                        age = (datetime.now() - order.date.replace(tzinfo=None)).total_seconds()
+                    if age < 86400:
+                        self.notify_admin(
+                            f"ℹ️ Оплаченный заказ <a href='https://funpay.com/orders/{order.id}/'>"
+                            f"#{order.id}</a> ({escape(order.buyer_username)}) не был выдан "
+                            f"(бот был выключен). Выдайте вручную: /deliver {order.id}")
+            except Exception:
+                log.exception("INITIAL_ORDER check failed")
         elif et is enums.EventTypes.ORDER_STATUS_CHANGED:
             if event.order.status is enums.OrderStatuses.REFUNDED:
                 self.engine.on_refund(event.order.id)

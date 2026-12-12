@@ -37,10 +37,23 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 
 
+def _cookie_header(session_token: str) -> str:
+    """
+    Допускает как голое значение cookie, так и готовую строку cookie
+    (полезно, если NextAuth разбил токен на части: ...session-token.0=...; .1=...).
+    """
+    token = (session_token or "").strip()
+    if not token:
+        return ""
+    if token.startswith("__Secure-next-auth.session-token") or ";" in token:
+        return token
+    return f"__Secure-next-auth.session-token={token}"
+
+
 def _headers(session_token: str, access_token: str = "") -> dict:
     h = {
         "User-Agent": UA,
-        "Cookie": f"__Secure-next-auth.session-token={session_token}",
+        "Cookie": _cookie_header(session_token),
         "Origin": CHATGPT_BASE,
         "Referer": f"{CHATGPT_BASE}/",
         "Accept": "application/json",
@@ -56,7 +69,8 @@ async def _session_alive(session, session_token: str) -> tuple[bool | None, str]
         async with session.get(f"{CHATGPT_BASE}/api/auth/session",
                                headers=_headers(session_token), timeout=aiohttp.ClientTimeout(total=20)) as r:
             if r.status == 403:
-                return False, "403"
+                # Cloudflare не пускает: считать сессию «мёртвой» нельзя — проверка неопределённа
+                return None, "HTTP 403 (Cloudflare)"
             if r.status != 200:
                 return None, f"HTTP {r.status}"
             data = await r.json(content_type=None)
@@ -79,7 +93,8 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
         async with aiohttp.ClientSession(headers={"User-Agent": UA}) as s:
             alive, why = await _session_alive(s, session_token)
             if alive is False:
-                return True, f"сессия уже недействительна ({why})"
+                # Мёртвый токен продавца НЕ означает, что сессия покупателя тоже закрыта.
+                return False, f"session-token недействителен ({why}) — отозвать сессии автоматически нельзя"
             access_token = ""
             if alive:
                 try:

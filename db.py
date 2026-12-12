@@ -3,6 +3,7 @@
 Хранилище данных (SQLite): аккаунты ChatGPT, аренды, пользователи, обработанные заказы.
 Потокобезопасно: все операции сериализуются одним замком (FunPay-поток + asyncio-таймеры).
 """
+import json
 import sqlite3
 import threading
 import time
@@ -70,6 +71,13 @@ def init_db():
         CREATE TABLE IF NOT EXISTS seen_orders (
             order_id TEXT PRIMARY KEY,
             seen_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_orders (
+            order_id TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            reason TEXT DEFAULT '',
+            created_at REAL NOT NULL,
+            last_try REAL NOT NULL DEFAULT 0
         );
         """)
         # --- Миграции со старых версий проекта ---
@@ -179,12 +187,13 @@ def list_accounts():
 
 
 def free_account():
-    """Первый включённый аккаунт без активной аренды."""
+    """Первый включённый аккаунт без активной аренды, который реально можно выдать."""
     with db() as c:
         row = c.execute("""
             SELECT a.* FROM accounts a
-            WHERE a.enabled=1 AND NOT EXISTS
-                (SELECT 1 FROM rentals r WHERE r.account_id=a.id AND r.active=1)
+            WHERE a.enabled=1
+              AND (a.password<>'' OR (a.mode='cookie' AND a.session_token<>''))
+              AND NOT EXISTS (SELECT 1 FROM rentals r WHERE r.account_id=a.id AND r.active=1)
             ORDER BY a.id LIMIT 1
         """).fetchone()
         return dict(row) if row else None
@@ -194,8 +203,9 @@ def free_accounts_count():
     with db() as c:
         return c.execute("""
             SELECT count(*) FROM accounts a
-            WHERE a.enabled=1 AND NOT EXISTS
-                (SELECT 1 FROM rentals r WHERE r.account_id=a.id AND r.active=1)
+            WHERE a.enabled=1
+              AND (a.password<>'' OR (a.mode='cookie' AND a.session_token<>''))
+              AND NOT EXISTS (SELECT 1 FROM rentals r WHERE r.account_id=a.id AND r.active=1)
         """).fetchone()[0]
 
 
@@ -312,6 +322,17 @@ def all_active_rentals():
         """)]
 
 
+def active_rentals_with_mail():
+    """Активные аренды, у аккаунтов которых есть пароль приложения почты (для проверки безопасности)."""
+    with db() as c:
+        return [dict(r) for r in c.execute("""
+            SELECT r.*, a.email, a.mail_password, a.imap_host
+            FROM rentals r JOIN accounts a ON a.id=r.account_id
+            WHERE r.active=1 AND COALESCE(a.mail_password,'')<>''
+            ORDER BY r.id
+        """)]
+
+
 def recent_rentals(limit=15):
     with db() as c:
         return [dict(r) for r in c.execute("""
@@ -349,3 +370,35 @@ def mark_order_seen(order_id):
 def is_order_seen(order_id):
     with db() as c:
         return c.execute("SELECT 1 FROM seen_orders WHERE order_id=?", (order_id,)).fetchone() is not None
+
+
+# ---------------- Заказы, ждущие выдачи ----------------
+def add_pending_order(order_id, payload: dict, reason: str = ""):
+    """Сохраняет заказ, который не удалось выдать сразу (нет аккаунтов / не найден чат)."""
+    with db() as c:
+        c.execute("""
+            INSERT INTO pending_orders(order_id, payload, reason, created_at, last_try)
+            VALUES(?,?,?,?,0)
+            ON CONFLICT(order_id) DO UPDATE SET
+                payload=excluded.payload, reason=excluded.reason
+        """, (order_id, json.dumps(payload, ensure_ascii=False), reason, time.time()))
+
+
+def pending_orders():
+    with db() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM pending_orders ORDER BY created_at")]
+
+
+def touch_pending_order(order_id):
+    with db() as c:
+        c.execute("UPDATE pending_orders SET last_try=? WHERE order_id=?", (time.time(), order_id))
+
+
+def remove_pending_order(order_id):
+    with db() as c:
+        c.execute("DELETE FROM pending_orders WHERE order_id=?", (order_id,))
+
+
+def pending_count():
+    with db() as c:
+        return c.execute("SELECT count(*) FROM pending_orders").fetchone()[0]

@@ -4,6 +4,7 @@
 Вызывается из FunPay-потока (новые заказы/сообщения) и из asyncio-таймера (tick).
 """
 import asyncio
+import json
 import logging
 import re
 import time
@@ -15,8 +16,8 @@ import mailer
 import openai_auth as oa
 from config import (
     AUTO_DELIVERY, DEFAULT_RENT_MINUTES, EXTEND_SAME_BUYER, FUNPAY_TITLE_MAP,
-    IMAP_LOOKBACK_MINUTES, MAX_RENT_HOURS, RENT_KEYWORDS, TZ_OFFSET_HOURS,
-    WARN_BEFORE_MINUTES,
+    IMAP_LOOKBACK_MINUTES, MAX_RENT_HOURS, PENDING_RETRY_SECONDS, RENT_KEYWORDS,
+    SECURITY_CHECK_MINUTES, TZ_OFFSET_HOURS, WARN_BEFORE_MINUTES,
 )
 
 log = logging.getLogger("engine")
@@ -72,11 +73,15 @@ class RentalEngine:
     """
     notify_admin(text_html) — уведомление админу в Telegram (потокобезопасная обёртка).
     send_funpay(chat_id, text) — отправка сообщения в чат FunPay (блокирующая, с ретраями).
+    resolve_chat(buyer_username) -> int — поиск чата FunPay по нику покупателя (0 = не найден).
     """
 
-    def __init__(self, notify_admin, send_funpay):
+    def __init__(self, notify_admin, send_funpay, resolve_chat=None):
         self.notify_admin = notify_admin
         self.send_funpay = send_funpay
+        self.resolve_chat = resolve_chat
+        self._last_security_check = 0.0
+        self._security_alerts = {}  # (rental_id, subject) -> True
 
     # ---------------- Выдача ----------------
 
@@ -89,6 +94,7 @@ class RentalEngine:
         if not force and not AUTO_DELIVERY:
             return "автовыдача выключена"
         if db.rental_by_order(oid):
+            db.remove_pending_order(oid)
             return "заказ уже обработан"
         if not force and not db.mark_order_seen(oid):
             return "заказ уже обработан"
@@ -113,27 +119,64 @@ class RentalEngine:
                 updated = db.extend_rental(active["id"], hours)
                 if chat_id:
                     self.send_funpay(chat_id, oa.extended_text(oid, hours, fmt_ends(updated["ends_at"])))
+                db.remove_pending_order(oid)
                 self.notify_admin(f"🔁 Продление: #{oid} · {escape(buyer_name)} · +{hours:g} ч "
                                   f"(до {fmt_ends(updated['ends_at'])}).")
                 return "продлено"
 
+        # Без чата покупателя данные выдать некуда — сохраняем заказ и попробуем позже.
+        if not chat_id and self.resolve_chat:
+            chat_id = self.resolve_chat(buyer_name) or 0
+            order["chat_id"] = chat_id
+        if not chat_id:
+            db.add_pending_order(oid, order, "no_chat")
+            self.notify_admin(f"⚠️ Заказ <a href='https://funpay.com/orders/{oid}/'>#{oid}</a> "
+                              f"({escape(buyer_name)}): не нашёл чат с покупателем — данные не отправлены. "
+                              f"Напишите покупателю первым или выполните /deliver {oid}.")
+            return "не найден чат с покупателем"
+
         account = db.free_account()
         if not account:
-            if chat_id:
-                self.send_funpay(chat_id, oa.no_accounts_text(oid))
+            db.add_pending_order(oid, order, "no_accounts")
+            self.send_funpay(chat_id, oa.no_accounts_text(oid))
             self.notify_admin(f"❗ Нет свободных аккаунтов! Заказ "
                               f"<a href='https://funpay.com/orders/{oid}/'>#{oid}</a> "
-                              f"({hours:g} ч, {escape(buyer_name)}) ждёт выдачи. "
-                              f"Добавьте аккаунты и выполните /deliver {oid}")
+                              f"({hours:g} ч, {escape(buyer_name)}) в очереди — выдастся автоматически, "
+                              f"как только появится свободный аккаунт (/import или /addacc).")
             return "нет свободных аккаунтов"
 
         rid = db.create_rental(account["id"], buyer_id, buyer_name, oid, chat_id, hours)
+        db.remove_pending_order(oid)
         rental = db.rental_by_order(oid)
-        if chat_id:
-            self._deliver(rental, account)
+        self._deliver(rental, account)
+        warn = ""
+        if not account.get("session_token"):
+            warn = (" ⚠️ У аккаунта нет session-token — после аренды не смогу отозвать доступ "
+                    "автоматически. Добавьте: /token " + escape(account["email"]) + " <token>.")
         self.notify_admin(f"🟢 Выдача: #{oid} · {escape(buyer_name)} · {hours:g} ч · "
-                          f"{escape(account['email'])} · до {fmt_ends(rental['ends_at'])}.")
+                          f"{escape(account['email'])} · до {fmt_ends(rental['ends_at'])}.{warn}")
         return f"выдан аккаунт {account['email']}"
+
+    def retry_pending(self, force_now: bool = False) -> list[str]:
+        """Повторяет выдачу заказов из очереди. Вызывается из tick() и после добавления аккаунтов."""
+        delivered = []
+        now = time.time()
+        for p in db.pending_orders():
+            if not force_now and now - (p.get("last_try") or 0) < PENDING_RETRY_SECONDS:
+                continue
+            db.touch_pending_order(p["order_id"])
+            try:
+                order = json.loads(p["payload"])
+            except Exception:
+                db.remove_pending_order(p["order_id"])
+                continue
+            if not order.get("chat_id") and self.resolve_chat:
+                order["chat_id"] = self.resolve_chat(order.get("buyer_name", "")) or 0
+            result = self.on_new_order(order, force=True)
+            log.info("Повтор выдачи #%s: %s", p["order_id"], result)
+            if result.startswith("выдан"):
+                delivered.append(p["order_id"])
+        return delivered
 
     def _deliver(self, rental: dict, account: dict):
         ends = fmt_ends(rental["ends_at"])
@@ -225,6 +268,9 @@ class RentalEngine:
         if account and account.get("session_token"):
             kicked = True
             kick_ok, detail = asyncio.run(oa.revoke_all_sessions(account["session_token"]))
+            if kick_ok:
+                # токен отозван вместе со всеми сессиями — хранить его больше нельзя
+                db.update_account(account["email"], session_token="")
         elif account:
             detail = "session-token не задан — отозвать автоматически нельзя"
         db.finish_rental(rental["id"], kicked, kick_ok, reason)
@@ -246,11 +292,17 @@ class RentalEngine:
         msg = (f"{head} · {escape(rental['buyer_name'])} · {escape(email_addr)}.\n"
                f"Отзыв сессий: {'✅ успешно' if kick_ok else '⚠️ НЕ выполнен'} ({escape(detail)}).")
         if kick_ok:
-            msg += (f"\nSession-token аккаунта тоже сброшен. Войдите в {escape(email_addr)} заново "
-                    f"и обновите токен: /token {escape(email_addr)} &lt;новый token&gt;")
+            msg += (f"\nВсе сессии аккаунта закрыты, старый session-token недействителен. "
+                    f"Войдите в {escape(email_addr)} заново и обновите токен: "
+                    f"/token {escape(email_addr)} &lt;новый token&gt;.\n"
+                    f"Если старый пароль не подошёл — его мог сменить покупатель. "
+                    f"Восстановите доступ через почту и выполните: "
+                    f"/rotate {escape(email_addr)} &lt;новый пароль&gt;.")
         elif kicked or (account and not account.get("session_token")):
             msg += ("\nЗакройте доступ вручную: chatgpt.com → Settings → Security → "
-                    "Active sessions → Log out all (или смените пароль аккаунта).")
+                    "Active sessions → Log out all (или смените пароль аккаунта). "
+                    "Если смена пароля уже была — восстановите доступ через почту и выполните "
+                    "/rotate &lt;email&gt; &lt;новый пароль&gt;.")
         self.notify_admin(msg)
         log.info("rental %s ended (%s), kick_ok=%s: %s", oid, reason, kick_ok, detail)
 
@@ -269,16 +321,55 @@ class RentalEngine:
     # ---------------- Таймер (вызывается каждые FUNPAY_POLL_INTERVAL секунд) ----------------
 
     def tick(self):
+        try:
+            self.retry_pending()
+        except Exception:
+            log.exception("retry_pending failed")
         for rental in db.rentals_to_warn(WARN_BEFORE_MINUTES * 60):
             db.mark_warned(rental["id"])
             if rental["chat_id"]:
                 left_min = max(1, int((rental["ends_at"] - time.time()) // 60))
                 self.send_funpay(rental["chat_id"], oa.warn_text(rental["funpay_order_id"], left_min))
+        self.security_tick()
         for rental in db.due_rentals():
             try:
                 self._end_rental(rental, "expired")
             except Exception as e:
                 log.exception("expire failed for %s: %s", rental["funpay_order_id"], e)
+
+    def security_tick(self):
+        """Проверяет почту активных аренд: не пришло ли письмо о смене пароля."""
+        if SECURITY_CHECK_MINUTES <= 0:
+            return
+        now = time.time()
+        if now - self._last_security_check < SECURITY_CHECK_MINUTES * 60:
+            return
+        self._last_security_check = now
+        for rental in db.active_rentals_with_mail():
+            try:
+                info = mailer.fetch_openai_mail(
+                    rental["email"], rental["mail_password"], rental.get("imap_host", ""),
+                    since_ts=rental["started_at"],
+                )
+            except Exception as e:
+                log.warning("security check failed for %s: %s", rental["email"], e)
+                continue
+            if info.get("kind") != "reset":
+                continue
+            subject = info.get("subject") or "password reset"
+            key = (rental["id"], subject)
+            if self._security_alerts.get(key):
+                continue
+            self._security_alerts[key] = True
+            self.notify_admin(
+                f"🚨 Покупатель <b>{escape(rental['buyer_name'])}</b> (заказ "
+                f"<a href='https://funpay.com/orders/{rental['funpay_order_id']}/'>"
+                f"#{rental['funpay_order_id']}</a>, аккаунт {escape(rental['email'])}) "
+                f"запросил СБРОС/СМЕНУ ПАРОЛЯ: «{escape(subject[:120])}». "
+                f"Ссылка из письма покупателю не передавалась. "
+                f"Проверьте аккаунт и после аренды смените пароль: "
+                f"/rotate {escape(rental['email'])} &lt;новый пароль&gt;."
+            )
 
     # ---------------- Импорт списка аккаунтов ----------------
 
@@ -307,3 +398,25 @@ class RentalEngine:
             else:
                 updated += 1
         return added, updated
+
+
+def add_accounts_text(text: str) -> tuple[int, int, int]:
+    """Добавляет аккаунты из одной или нескольких строк. Возвращает (добавлено, обновлено, пропущено)."""
+    added = updated = skipped = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 2 or "@" not in parts[0]:
+            skipped += 1
+            continue
+        email_addr, password = parts[0], parts[1]
+        mail_password = parts[2] if len(parts) > 2 else ""
+        imap_host = parts[3] if len(parts) > 3 else ""
+        session_token = parts[4] if len(parts) > 4 else ""
+        if db.add_account(email_addr, password, mail_password, imap_host, session_token):
+            added += 1
+        else:
+            updated += 1
+    return added, updated, skipped

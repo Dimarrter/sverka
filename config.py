@@ -51,6 +51,11 @@ MAX_RENT_HOURS = int(os.getenv("MAX_RENT_HOURS", "12"))
 WARN_BEFORE_MINUTES = int(os.getenv("WARN_BEFORE_MINUTES", "10"))
 # Часовой пояс для отображения времени окончания аренды (3 = МСК).
 TZ_OFFSET_HOURS = int(os.getenv("TZ_OFFSET_HOURS", "3"))
+# Как часто повторять выдачу заказов, ждущих аккаунтов (секунд).
+PENDING_RETRY_SECONDS = int(os.getenv("PENDING_RETRY_SECONDS", "60"))
+# Как часто проверять почту аккаунтов на письма о смене пароля во время аренды
+# (0 = выключить проверку).
+SECURITY_CHECK_MINUTES = int(os.getenv("SECURITY_CHECK_MINUTES", "10"))
 
 # --- База данных ---
 DB_PATH = PROJECT_DIR / (os.getenv("DB_PATH") or "bot.db")
