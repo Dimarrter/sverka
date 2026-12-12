@@ -231,7 +231,7 @@ async def screen(page, user, admin):
                 f"предупреждение за {WARN_BEFORE_MINUTES} мин.")
         rows = [[button("Обновить", "health")]]
     elif page == "import" and admin:
-        added, updated = engine_mod.import_accounts_file(ACCOUNTS_FILE)
+        added, updated = engine_mod.RentalEngine.import_accounts_file(ACCOUNTS_FILE)
         delivered = await asyncio.to_thread(engine.retry_pending, True)
         text = (f"<b>Импорт accounts.txt</b>\nДобавлено: {added}, обновлено: {updated}.")
         if delivered:
@@ -469,7 +469,7 @@ async def rental_watcher():
 async def main():
     global _loop
     db.init_db()
-    added, updated = engine_mod.import_accounts_file(ACCOUNTS_FILE)
+    added, updated = engine_mod.RentalEngine.import_accounts_file(ACCOUNTS_FILE)
     log.info("Аккаунты: +%s новых, %s обновлено. Свободно: %s", added, updated, db.free_accounts_count())
     if not FUNPAY_GOLDEN_KEY:
         log.error("FUNPAY_GOLDEN_KEY не задан — автовыдача работать не будет. Заполните .env!")
