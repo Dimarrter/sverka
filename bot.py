@@ -17,7 +17,6 @@ import db
 from config import (
     ADMIN_ID,
     BOT_TOKEN,
-    DEFAULT_RENT_MINUTES,
     FUNPAY_POLL_INTERVAL,
     TELEGRAM_PROXY,
 )
@@ -64,6 +63,30 @@ def link(label, url):
     return InlineKeyboardButton(text=label, url=url)
 
 
+RENTAL_CARDS = {
+    "gpt1": ("1 час", "Разобрать один вопрос или отредактировать короткий текст."),
+    "gpt2": ("2 часа", "Подготовить план выступления и тезисы для слайдов."),
+    "gpt3": ("3 часа", "Разобрать учебную тему и потренироваться на примерах."),
+    "gpt4": ("4 часа", "Поработать над проектом от первого наброска до разбора деталей."),
+    "gpt5": ("5 часов", "Собрать материалы, написать черновик и вычитать готовую работу."),
+}
+
+
+def rental_card(page):
+    duration, example = RENTAL_CARDS[page]
+    price = int(page[-1]) * 70
+    text = (
+        "<b>✦ ChatGPT Plus</b>   ·   Аренда аккаунта\n\n"
+        f"<blockquote><b>{duration}   ·   {price} ₽</b>\n{example}</blockquote>\n\n"
+        "🔒 <b>Аренда временно недоступна</b>"
+    )
+    tabs = []
+    for hours, key in enumerate(RENTAL_CARDS, start=1):
+        label = f"● {hours} ч" if page == key else f"{hours} ч"
+        tabs.append(button(label, key))
+    return text, [tabs, [button("‹ Каталог", "catalog")]]
+
+
 async def prices():
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
         async with session.get(PROFILE) as response:
@@ -90,8 +113,7 @@ async def screen(page, user, admin):
             rows += [[button("＋ Добавить аккаунт", "add"), button("Мои аккаунты", "stock")],
                      [button("Заказы ChatGPT", "pending"), button("Тарифы", "rules")],
                      [button("Активные аренды", "active"), button("Статистика", "stats")],
-                     [button("Продажи", "sales"), button("Связь с FunPay", "health")],
-                     [button("Предпросмотр · ChatGPT Plus", "preview")]]
+                     [button("Продажи", "sales"), button("Связь с FunPay", "health")]]
     elif page == "help":
         text = ("<b>Помощь с заказом</b>\n\nОткройте «Мои покупки», выберите заказ "
                 "и напишите продавцу в чате. Укажите номер заказа и опишите вопрос.")
@@ -108,20 +130,23 @@ async def screen(page, user, admin):
     elif page == "health" and admin:
         text = f"<b>Мониторинг FunPay</b>\n\n{escape(status)}\nИнтервал проверки — {FUNPAY_POLL_INTERVAL} с."
         rows = [[button("Обновить", "health"), button("Продажи", "sales")]]
-    elif page == "preview" and admin:
-        text = (f"<b>ChatGPT Plus</b>  ·  Черновик\n\nАренда на {DEFAULT_RENT_MINUTES} мин\n"
-                "Цена пока не указана\n\n<i>Виден только администратору. Лот ещё не опубликован.</i>")
-    elif page == "catalog" or page in OFFERS:
+    elif page == "catalog":
+        text = "<b>FastGoMarket  ·  Каталог</b>\n\nВыберите раздел для просмотра товаров."
+        rows = [[button("🔒 ChatGPT Plus · Аренда 1–5 ч", "gpt1")],
+                [button("🎮 CS2 Prime · Покупка", "cs2")]]
+    elif page in RENTAL_CARDS or (page == "preview" and admin):
+        text, rows = rental_card("gpt1" if page == "preview" else page)
+    elif page == "cs2" or page in OFFERS:
         try:
             available = await prices()
         except (aiohttp.ClientError, TimeoutError, ValueError):
             text = "Не удалось обновить цены. Посмотрите предложения в профиле продавца."
             rows = [[link("FastGoMarket ↗", PROFILE)], [button("Повторить", page)]]
         else:
-            if page == "catalog":
+            if page == "cs2":
                 text = "<b>Каталог  ·  CS2 Prime</b>\n\n" + ("Выберите вариант." if available else "Сейчас нет доступных вариантов.")
                 rows = [[button(f"{OFFERS[key]} · {price}", key)] for key, price in available.items()]
-                rows.append([button("Обновить цены", "catalog")])
+                rows.append([button("Обновить цены", "cs2"), button("‹ Каталог", "catalog")])
             else:
                 if page in available:
                     text = (f"<b>🎮 CS2 Prime</b>\n{OFFERS[page]}\n\n"
@@ -130,7 +155,7 @@ async def screen(page, user, admin):
                     rows = [[link("Открыть товар на FunPay ↗", f"https://funpay.com/lots/offer?id={page}")]]
                 else:
                     text = "Товар сейчас недоступен."
-                rows.append([button("‹ Каталог", "catalog"), button("Помощь", "help")])
+                rows.append([button("‹ CS2 Prime", "cs2"), button("Помощь", "help")])
     elif admin:
         text, rows = ledger.panel(page)
     else:
