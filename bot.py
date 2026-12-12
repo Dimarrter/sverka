@@ -415,6 +415,20 @@ async def cmd_code(m: Message, command: CommandObject):
     await m.answer(escape(result))
 
 
+@router.message(Command("resend"))
+async def cmd_resend(m: Message, command: CommandObject):
+    """Повторно отправить данные аккаунта в чат FunPay, если первое сообщение не дошло."""
+    if not is_admin(m):
+        return
+    oid = (command.args or "").strip().lstrip("#")
+    if not oid:
+        await m.answer("Формат: /resend ORDER_ID — повторно отправить данные аккаунта "
+                       "в чат FunPay (если сообщение о выдаче не дошло до покупателя).")
+        return
+    result = await asyncio.to_thread(engine.admin_resend, oid)
+    await m.answer(escape(result))
+
+
 @router.message(F.text)
 async def admin_input(m: Message):
     global pending_input
