@@ -62,10 +62,23 @@ DB_PATH = PROJECT_DIR / (os.getenv("DB_PATH") or "bot.db")
 
 # --- Аккаунты ChatGPT ---
 # Файл со списком аккаунтов, импортируется при старте (формат в README и accounts.example.txt).
+# Поддерживаются два способа выдачи кода входа:
+#   email|пароль_chatgpt|секрет_2fa.cn          — код считается ботом (TOTP);
+#   email|пароль_chatgpt|пароль_приложения_почты — код достаётся из письма (IMAP).
 ACCOUNTS_FILE = PROJECT_DIR / (os.getenv("ACCOUNTS_FILE") or "accounts.txt")
 IMAP_TIMEOUT = int(os.getenv("IMAP_TIMEOUT", "25"))
 # Насколько глубоко смотреть почту при поиске кода (минуты до старта аренды).
 IMAP_LOOKBACK_MINUTES = int(os.getenv("IMAP_LOOKBACK_MINUTES", "20"))
+
+# --- Коды 2FA (TOTP, как на 2fa.cn) ---
+# Длина кода и период обновления: OpenAI использует 6 цифр / 30 секунд.
+TOTP_DIGITS = int(os.getenv("TOTP_DIGITS", "6"))
+TOTP_PERIOD = int(os.getenv("TOTP_PERIOD", "30"))
+# Если до смены кода осталось меньше N секунд — подождать нового окна, чтобы покупатель
+# не получил код, который протухнет, пока он открывает страницу входа.
+TOTP_MIN_REMAINING_SECONDS = int(os.getenv("TOTP_MIN_REMAINING_SECONDS", "12"))
+# Максимальное время ожидания нового окна (секунд, не больше периода кода).
+TOTP_MAX_WAIT_SECONDS = int(os.getenv("TOTP_MAX_WAIT_SECONDS", "12"))
 
 # --- OpenAI: отзыв сессий («выйти со всех устройств») ---
 # Приватные эндпоинты OpenAI могут меняться. Бот пробует их по очереди и проверяет результат.

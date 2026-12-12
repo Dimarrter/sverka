@@ -142,14 +142,36 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
 
 # ---------------- Тексты сообщений (FunPay — обычный текст) ----------------
 
-def delivery_text_password(order_id: str, email_addr: str, password: str, hours: float, ends_str: str) -> str:
+def delivery_text_password(order_id: str, email_addr: str, password: str, hours: float, ends_str: str,
+                           code_mode: str = "email") -> str:
+    """
+    Данные для входа в ChatGPT и Codex.
+    code_mode: 'totp' — код 2FA считает бот; 'email' — код приходит письмом;
+    'none' — автоматическая выдача кода не настроена (продавец поможет вручную).
+    """
+    if code_mode == "totp":
+        how = (
+            "Аккаунт защищён 2FA. Когда сайт попросит код подтверждения — напишите в этот чат "
+            "слово: код\n"
+            "Пришлю код 2FA. Он живёт ~30 секунд, поэтому запрашивайте его, уже открыв страницу "
+            "входа, и вводите сразу."
+        )
+    elif code_mode == "email":
+        how = ("Если сайт попросит код из письма — напишите в этот чат слово: код\n"
+               "Пришлю код из почты аккаунта.")
+    else:
+        how = ("Если сайт попросит код подтверждения — напишите в этот чат слово: код, "
+               "продавец подключится и поможет вручную.")
     return (
         f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours:g} ч.\n\n"
         f"🔑 Данные для входа:\n"
         f"Логин (email): {email_addr}\n"
         f"Пароль: {password}\n\n"
-        f"Как войти: chatgpt.com → Log in → введите email и пароль.\n"
-        f"Если сайт попросит код из письма — напишите в этот чат слово: код\n"
+        f"Куда входить:\n"
+        f"• ChatGPT — chatgpt.com → Log in → email и пароль.\n"
+        f"• Codex — chatgpt.com/codex (в браузере) или команда codex login (в Codex CLI):\n"
+        f"  выберите «Sign in with ChatGPT» и войдите этими же данными.\n\n"
+        f"{how}\n"
         f"⚠️ Код выдаётся ОДИН раз на заказ и только для входа.\n\n"
         f"⏳ Аренда активна до {ends_str}. Команды в чате: время · код · помощь\n\n"
         f"Правила: не меняйте данные аккаунта и не выходите из него раньше времени. "
@@ -180,6 +202,22 @@ def code_text(order_id: str, code: str) -> str:
         f"🔐 Код для входа по заказу #{order_id}: {code}\n"
         f"Введите его на странице входа OpenAI. Код действует несколько минут.\n"
         f"Это единственная выдача кода по этому заказу."
+    )
+
+
+def code_text_totp(order_id: str, code: str, seconds_left: int) -> str:
+    """Одноразовый код 2FA (TOTP) — живёт ~30 секунд, поэтому пишем, сколько осталось."""
+    seconds_left = max(1, int(seconds_left))
+    return (
+        f"🔐 Код 2FA для входа по заказу #{order_id}: {code}\n"
+        f"⏱ Введите СРАЗУ — код действует ещё ~{seconds_left} сек., затем сменится и перестанет "
+        f"работать.\n"
+        f"Куда вводить:\n"
+        f"• ChatGPT — chatgpt.com → Log in → «Enter verification code»;\n"
+        f"• Codex — chatgpt.com/codex или codex login → «Sign in with ChatGPT» → на шаге "
+        f"двухфакторной проверки.\n"
+        f"Это единственная выдача кода по этому заказу: повторно код не выдаётся, "
+        f"войти с нового устройства после аренды не получится."
     )
 
 
@@ -244,8 +282,10 @@ def no_accounts_text(order_id: str) -> str:
 def help_text(order_id: str, ends_str: str) -> str:
     return (
         f"Команды по заказу #{order_id} (аренда до {ends_str}):\n"
-        f"код — получить код входа из письма (один раз на заказ);\n"
+        f"код — одноразовый код входа (2FA или из письма), выдаётся один раз на заказ;\n"
         f"время — сколько осталось;\n"
         f"помощь — эта справка.\n"
-        f"Вход: chatgpt.com → Log in → логин и пароль из сообщения о выдаче."
+        f"Вход в ChatGPT: chatgpt.com → Log in → логин и пароль из сообщения о выдаче.\n"
+        f"Вход в Codex: chatgpt.com/codex или codex login → «Sign in with ChatGPT».\n"
+        f"После окончания аренды все сессии аккаунта закрываются автоматически."
     )

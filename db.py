@@ -39,6 +39,7 @@ def init_db():
             password TEXT DEFAULT '',
             mail_password TEXT DEFAULT '',      -- пароль приложения почты (IMAP), для кодов входа
             imap_host TEXT DEFAULT '',          -- пусто = определить по домену почты
+            totp_secret TEXT DEFAULT '',        -- секрет 2FA (TOTP, как на 2fa.cn) — код считается ботом
             session_token TEXT DEFAULT '',      -- cookie __Secure-next-auth.session-token (для отзыва сессий)
             mode TEXT DEFAULT 'password',       -- password | cookie
             note TEXT DEFAULT '',
@@ -63,6 +64,7 @@ def init_db():
             active INTEGER NOT NULL DEFAULT 1,
             code_sent INTEGER NOT NULL DEFAULT 0,
             code_sent_at REAL,
+            code_source TEXT DEFAULT '',        -- '' | 'totp' | 'email' — откуда был выдан код
             warned INTEGER NOT NULL DEFAULT 0,
             kicked INTEGER NOT NULL DEFAULT 0,
             kick_ok INTEGER NOT NULL DEFAULT 0,
@@ -85,6 +87,7 @@ def init_db():
         for col, ddl in (
             ("mail_password", "TEXT DEFAULT ''"),
             ("imap_host", "TEXT DEFAULT ''"),
+            ("totp_secret", "TEXT DEFAULT ''"),
             ("mode", "TEXT DEFAULT 'password'"),
             ("enabled", "INTEGER NOT NULL DEFAULT 1"),
             ("added_at", "REAL NOT NULL DEFAULT 0"),
@@ -109,6 +112,7 @@ def init_db():
                 active INTEGER NOT NULL DEFAULT 1,
                 code_sent INTEGER NOT NULL DEFAULT 0,
                 code_sent_at REAL,
+                code_source TEXT DEFAULT '',
                 warned INTEGER NOT NULL DEFAULT 0,
                 kicked INTEGER NOT NULL DEFAULT 0,
                 kick_ok INTEGER NOT NULL DEFAULT 0,
@@ -122,6 +126,7 @@ def init_db():
                 ("chat_id", "INTEGER NOT NULL DEFAULT 0"),
                 ("code_sent", "INTEGER NOT NULL DEFAULT 0"),
                 ("code_sent_at", "REAL"),
+                ("code_source", "TEXT DEFAULT ''"),
                 ("warned", "INTEGER NOT NULL DEFAULT 0"),
                 ("kicked", "INTEGER NOT NULL DEFAULT 0"),
                 ("kick_ok", "INTEGER NOT NULL DEFAULT 0"),
@@ -133,27 +138,30 @@ def init_db():
 
 # ---------------- Аккаунты ----------------
 
-def add_account(email, password="", mail_password="", imap_host="", session_token="", mode="password", note=""):
+def add_account(email, password="", mail_password="", imap_host="", session_token="", mode="password",
+                note="", totp_secret=""):
     """Добавляет аккаунт. Если email уже есть — обновляет переданные непустые поля."""
     with db() as c:
         row = c.execute("SELECT id FROM accounts WHERE email=?", (email,)).fetchone()
         if row:
             for col, val in (("password", password), ("mail_password", mail_password),
                              ("imap_host", imap_host), ("session_token", session_token),
-                             ("mode", mode), ("note", note)):
+                             ("mode", mode), ("note", note), ("totp_secret", totp_secret)):
                 if val:
                     c.execute(f"UPDATE accounts SET {col}=? WHERE id=?", (val, row["id"]))
             return False
         c.execute(
-            "INSERT INTO accounts(email,password,mail_password,imap_host,session_token,mode,note,added_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (email, password, mail_password, imap_host, session_token, mode, note, time.time()),
+            "INSERT INTO accounts(email,password,mail_password,imap_host,session_token,mode,note,"
+            "added_at,totp_secret) VALUES(?,?,?,?,?,?,?,?,?)",
+            (email, password, mail_password, imap_host, session_token, mode, note, time.time(),
+             totp_secret),
         )
         return True
 
 
 def update_account(email, **fields):
-    allowed = {"password", "mail_password", "imap_host", "session_token", "mode", "note", "enabled"}
+    allowed = {"password", "mail_password", "imap_host", "session_token", "mode", "note", "enabled",
+               "totp_secret"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return False
@@ -280,9 +288,15 @@ def extend_rental(rental_id, hours):
         return dict(row)
 
 
-def mark_code_sent(rental_id):
+def mark_code_sent(rental_id, source: str = ""):
+    """Помечает, что одноразовый код выдан. source: 'totp' (секрет 2FA) или 'email' (письмо)."""
     with db() as c:
-        c.execute("UPDATE rentals SET code_sent=1, code_sent_at=? WHERE id=?", (time.time(), rental_id))
+        if source:
+            c.execute("UPDATE rentals SET code_sent=1, code_sent_at=?, code_source=? WHERE id=?",
+                      (time.time(), source, rental_id))
+        else:
+            c.execute("UPDATE rentals SET code_sent=1, code_sent_at=? WHERE id=?",
+                      (time.time(), rental_id))
 
 
 def reset_code_flag(rental_id):
@@ -350,6 +364,18 @@ def stats():
             "total": c.execute("SELECT count(*) FROM rentals").fetchone()[0],
             "hours": c.execute("SELECT COALESCE(SUM(hours),0) FROM rentals").fetchone()[0],
             "codes": c.execute("SELECT count(*) FROM rentals WHERE code_sent=1").fetchone()[0],
+            "codes_totp": c.execute(
+                "SELECT count(*) FROM rentals WHERE code_sent=1 AND code_source='totp'").fetchone()[0],
+            "codes_email": c.execute(
+                "SELECT count(*) FROM rentals WHERE code_sent=1 AND code_source='email'").fetchone()[0],
+            "totp_accounts": c.execute(
+                "SELECT count(*) FROM accounts WHERE COALESCE(totp_secret,'')<>''").fetchone()[0],
+            "mail_accounts": c.execute(
+                "SELECT count(*) FROM accounts WHERE COALESCE(mail_password,'')<>''").fetchone()[0],
+            "no_code_accounts": c.execute("""
+                SELECT count(*) FROM accounts
+                WHERE COALESCE(totp_secret,'')='' AND COALESCE(mail_password,'')=''
+                  AND mode<>'cookie'""").fetchone()[0],
             "kicked_ok": c.execute("SELECT count(*) FROM rentals WHERE kicked=1 AND kick_ok=1").fetchone()[0],
             "kick_fail": c.execute("SELECT count(*) FROM rentals WHERE kicked=1 AND kick_ok=0").fetchone()[0],
         }

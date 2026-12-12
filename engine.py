@@ -14,6 +14,7 @@ from html import escape
 import db
 import mailer
 import openai_auth as oa
+import totp
 from config import (
     AUTO_DELIVERY, DEFAULT_RENT_MINUTES, EXTEND_SAME_BUYER, FUNPAY_TITLE_MAP,
     MAX_RENT_HOURS, PENDING_RETRY_SECONDS, RENT_KEYWORDS,
@@ -84,6 +85,135 @@ def parse_token_args(args: str) -> tuple[str, str] | None:
     if not email_addr or not token:
         return None
     return email_addr, token
+
+
+# ---------------- Разбор строки аккаунта ----------------
+
+_IMAP_HOST_RE = re.compile(
+    r"^(?=.{4,253}$)[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+$", re.I)
+
+
+def _looks_like_session_token(value: str) -> bool:
+    """Cookie/JWT-токен ChatGPT: префикс NextAuth, «eyJ…» (JWE) или просто очень длинная строка."""
+    v = (value or "").strip()
+    if not v:
+        return False
+    return (v.startswith("__Secure-next-auth.session-token") or v.startswith("eyJ")
+            or len(v) >= 100)
+
+
+def _looks_like_imap_host(value: str) -> bool:
+    v = (value or "").strip()
+    return bool(_IMAP_HOST_RE.match(v)) and "@" not in v
+
+
+def parse_account_line(line: str) -> dict | None:
+    """
+    Разбирает одну строку списка аккаунтов (разделитель «|»).
+
+    Поддерживаемые форматы:
+      email|пароль_от_chatgpt|секрет_2fa.cn                       ← код входа считает сам бот (TOTP)
+      email|пароль_от_chatgpt|пароль_приложения_почты[|imap_host][|session_token]   ← код из письма
+      любые поля в любом порядке, если помечены префиксами:
+        2fa: / totp: / mfa: — секрет 2FA,  mail: — пароль приложения почты,
+        token: — session-token,  imap: — хост IMAP,  note: — пометка,  cookie / password — режим.
+
+    Третье поле распознаётся автоматически: заглавный base32-ключ длиной >= 16
+    (или строчный, но с цифрами 2-7) — это секрет 2FA; всё остальное — пароль почты,
+    как в старом формате. Сомневаетесь — пишите префикс: «2fa:КЛЮЧ» или «mail:ПАРОЛЬ».
+
+    Возвращает dict с полями db.add_account или None, если строка не похожа на аккаунт.
+    """
+    parts = [p.strip() for p in (line or "").split("|")]
+    if len(parts) < 2 or "@" not in parts[0]:
+        return None
+    acc = {"email": parts[0], "password": parts[1], "mail_password": "", "imap_host": "",
+           "session_token": "", "mode": "password", "note": "", "totp_secret": ""}
+    slot = 0  # позиция для полей без явного префикса: 0 — почта, 1 — imap, 2 — токен, 3+ — пометка
+    for value in parts[2:]:
+        if not value:
+            slot += 1  # пустое поле — намеренный пропуск позиции (…|mail||token)
+            continue
+        kind, body = totp.split_field_prefix(value)
+        low = value.lower()
+        # --- явные префиксы ---
+        if kind == "totp":
+            secret = totp.normalize_secret(body)
+            if secret and totp.is_valid_secret(secret):
+                acc["totp_secret"] = secret
+            else:
+                acc["note"] = (acc["note"] + "; " if acc["note"] else "") + "2FA-ключ не распознан"
+            continue
+        if kind == "mail":
+            acc["mail_password"] = body
+            continue
+        if low.startswith(("token:", "cookie:")):
+            acc["session_token"] = " ".join(value.split(":", 1)[1].split())
+            continue
+        if low.startswith("imap:") and _looks_like_imap_host(value.split(":", 1)[1]):
+            acc["imap_host"] = value.split(":", 1)[1].strip().lower()
+            continue
+        if low.startswith("note:"):
+            acc["note"] = value.split(":", 1)[1].strip()
+            continue
+        if low in ("cookie", "password"):
+            acc["mode"] = low
+            continue
+        # --- распознавание по содержимому ---
+        if _looks_like_session_token(value):
+            acc["session_token"] = " ".join(value.split())
+            continue
+        if totp.looks_like_totp(value):
+            acc["totp_secret"] = totp.normalize_secret(value)
+            continue
+        if _looks_like_imap_host(value):
+            acc["imap_host"] = value.lower()
+            continue
+        # --- позиционный фолбэк (старый формат: почта → imap-хост → session-token) ---
+        if slot == 1 and "." not in value:
+            slot = 2  # imap-хост всегда с точкой; короткое значение скорее токен
+        if slot == 0 and not acc["mail_password"]:
+            acc["mail_password"] = value
+        elif slot == 1 and not acc["imap_host"]:
+            acc["imap_host"] = value.lower()
+        elif slot == 2 and not acc["session_token"]:
+            acc["session_token"] = " ".join(value.split())
+        elif not acc["mail_password"]:
+            acc["mail_password"] = value
+        elif not acc["imap_host"]:
+            acc["imap_host"] = value.lower()
+        elif not acc["session_token"]:
+            acc["session_token"] = " ".join(value.split())
+        elif not acc["note"]:
+            acc["note"] = value
+        slot += 1
+    return acc
+
+
+def account_summary(acc: dict) -> str:
+    """Человеческое описание распознанных полей — админ сразу видит, что понял бот."""
+    bits = []
+    if acc.get("totp_secret"):
+        bits.append("2FA-ключ ✓")
+    if acc.get("mail_password"):
+        bits.append("почта ✓")
+    if acc.get("imap_host"):
+        bits.append("imap " + acc["imap_host"])
+    if acc.get("session_token"):
+        bits.append("token ✓")
+    if acc.get("mode") and acc["mode"] != "password":
+        bits.append("режим " + acc["mode"])
+    if not acc.get("totp_secret") and not acc.get("mail_password") and acc.get("mode") != "cookie":
+        bits.append("⚠️ код входа выдать не смогу (нет ни 2FA-ключа, ни пароля почты)")
+    if acc.get("note"):
+        bits.append("⚠️ " + acc["note"])
+    return acc["email"] + (" · " + " · ".join(bits) if bits else "")
+
+
+def save_parsed_account(acc: dict) -> bool:
+    """Кладет разобранный аккаунт в базу. True — добавлен новый, False — обновлён существующий."""
+    return db.add_account(acc["email"], acc["password"], acc["mail_password"], acc["imap_host"],
+                          acc["session_token"], acc["mode"], acc["note"], acc["totp_secret"])
 
 
 class RentalEngine:
@@ -178,12 +308,23 @@ class RentalEngine:
                               f"({escape(buyer_name)}): аккаунт {escape(account['email'])} выдан, "
                               f"но сообщение с данными НЕ дошло до чата FunPay. "
                               f"Повторите отправку: /resend {oid} (или завершите аренду: /end {oid}).")
+        code_mode = self._code_mode(account)
+        code_note = {
+            "totp": " Код 2FA выдам покупателю один раз по слову «код».",
+            "email": " Код из письма выдам покупателю один раз по слову «код».",
+            "cookie": " Вход по cookie — код покупателю не нужен.",
+            "none": " ⚠️ Код входа выдать не смогу: нет ни 2FA-ключа, ни пароля приложения почты.",
+        }[code_mode]
         warn = ""
         if not account.get("session_token"):
             warn = (" ⚠️ У аккаунта нет session-token — после аренды не смогу отозвать доступ "
-                    "автоматически. Добавьте: /token " + escape(account["email"]) + " <token>.")
+                    "автоматически."
+                    + (" Без нового кода 2FA покупатель войти не сможет, но сессии всё равно "
+                       "закройте вручную." if code_mode == "totp" else "")
+                    + " Добавьте: /token " + escape(account["email"]) + " <token>.")
         self.notify_admin(f"🟢 Выдача: #{oid} · {escape(buyer_name)} · {hours:g} ч · "
-                          f"{escape(account['email'])} · до {fmt_ends(rental['ends_at'])}.{warn}")
+                          f"{escape(account['email'])} · до {fmt_ends(rental['ends_at'])}."
+                          f"{code_note}{warn}")
         return f"выдан аккаунт {account['email']}"
 
     def retry_pending(self, force_now: bool = False) -> list[str]:
@@ -210,6 +351,17 @@ class RentalEngine:
                 db.remove_pending_order(p["order_id"])
         return delivered
 
+    @staticmethod
+    def _code_mode(account: dict) -> str:
+        """Как бот выдаёт одноразовый код входа: 'totp' | 'email' | 'none' | 'cookie'."""
+        if account.get("mode") == "cookie":
+            return "cookie"
+        if (account.get("totp_secret") or "").strip():
+            return "totp"
+        if (account.get("mail_password") or "").strip():
+            return "email"
+        return "none"
+
     def _deliver(self, rental: dict, account: dict) -> bool:
         """Отправляет данные аккаунта в чат FunPay. True — сообщение ушло."""
         ends = fmt_ends(rental["ends_at"])
@@ -218,7 +370,8 @@ class RentalEngine:
                                            account["session_token"], rental["hours"], ends)
         else:
             text = oa.delivery_text_password(rental["funpay_order_id"], account["email"],
-                                             account["password"], rental["hours"], ends)
+                                             account["password"], rental["hours"], ends,
+                                             code_mode=self._code_mode(account))
         return bool(self.send_funpay(rental["chat_id"], text))
 
     def admin_resend(self, order_id: str) -> str:
@@ -272,11 +425,35 @@ class RentalEngine:
             self.send_funpay(chat_id, "Для этого аккаунта вход по cookie — код не нужен. "
                                       "Следуйте инструкции из сообщения о выдаче.")
             return False
+        # --- аккаунт с 2FA: код считается ботом по секретному ключу (как на 2fa.cn) ---
+        secret = (account.get("totp_secret") or "").strip()
+        if secret:
+            code, left = totp.fresh_code(secret)
+            if not code:
+                self.send_funpay(chat_id, "Автоматическая выдача кода для этого аккаунта не настроена. "
+                                          "Продавец уведомлён и поможет вручную.")
+                self.notify_admin(f"⚠️ Покупатель просит код по #{oid}, но 2FA-ключ аккаунта "
+                                  f"{escape(account['email'])} не распознан. Обновите ключ: "
+                                  f"/totp {escape(account['email'])} &lt;ключ с 2fa.cn&gt;")
+                return False
+            # флаг «код выдан» ставим только после успешной отправки: если FunPay не принял
+            # сообщение, покупатель сможет запросить код ещё раз (код всё равно одноразовый).
+            if not self.send_funpay(chat_id, oa.code_text_totp(oid, code, left)):
+                self.notify_admin(f"⚠️ Код 2FA по #{oid} посчитан, но отправить его в чат FunPay "
+                                  f"не удалось. Повторите сразу: /code {oid} (код живёт ~30 секунд).")
+                return False
+            db.mark_code_sent(rental["id"], "totp")
+            self.notify_admin(f"🔐 Код 2FA выдан по #{oid} ({escape(rental['buyer_name'])}), "
+                              f"аккаунт {escape(account['email'])} · {totp.describe(secret)}. "
+                              f"Повторно не выдаётся.")
+            return True
         if not account.get("mail_password"):
             self.send_funpay(chat_id, "Автоматическая выдача кода для этого аккаунта не настроена. "
                                       "Продавец уведомлён и поможет вручную.")
             self.notify_admin(f"⚠️ Покупатель просит код по #{oid}, но у {escape(account['email'])} "
-                              f"не задан пароль приложения почты. Задайте /addacc или смотрите почту вручную.")
+                              f"не задан ни 2FA-ключ, ни пароль приложения почты — код взять негде. "
+                              f"Добавьте: /totp {escape(account['email'])} &lt;ключ&gt; или "
+                              f"/addacc {escape(account['email'])}|пароль|2fa:КЛЮЧ.")
             return False
         # mailer сам отнимает IMAP_LOOKBACK_MINUTES от since_ts — второй раз вычитать не нужно,
         # иначе в чат может уйти код от прошлой аренды этого же аккаунта.
@@ -303,7 +480,7 @@ class RentalEngine:
                 self.notify_admin(f"⚠️ Код входа по #{oid} получен из почты {escape(account['email'])}, "
                                   f"но отправить его в чат FunPay не удалось. Повторите: /code {oid}.")
                 return False
-            db.mark_code_sent(rental["id"])
+            db.mark_code_sent(rental["id"], "email")
             self.notify_admin(f"🔐 Код входа выдан по #{oid} ({escape(rental['buyer_name'])}), "
                               f"аккаунт {escape(account['email'])}. Повторно не выдаётся.")
             return True
@@ -315,9 +492,38 @@ class RentalEngine:
         if not rental or not rental["active"]:
             return "Активная аренда по заказу не найдена."
         if self._send_code(rental, admin_override=True):
-            return "Код отправлен в чат FunPay (админский режим)."
-        return ("Код НЕ отправлен: нет письма с кодом, почта недоступна, аккаунт в режиме cookie "
-                "или FunPay не принял сообщение. Подробности — в логе/уведомлениях.")
+            return "Код отправлен в чат FunPay (админский режим). Покупателю он уходит один раз."
+        return ("Код НЕ отправлен: битый 2FA-ключ, нет письма с кодом, почта недоступна, "
+                "аккаунт в режиме cookie или FunPay не принял сообщение. "
+                "Подробности — в логе/уведомлениях.")
+
+    def admin_totp(self, email_addr: str, code: str = "") -> str:
+        """
+        /totp email — показать текущий код 2FA аккаунта (для ручной помощи покупателю);
+        /totp email код — проверить, что сохранённый ключ рабочий.
+        """
+        account = db.account_by_email(email_addr)
+        if not account:
+            return "Аккаунт не найден: " + email_addr
+        secret = (account.get("totp_secret") or "").strip()
+        if code:
+            if not secret:
+                return (f"У {email_addr} нет 2FA-ключа — проверять нечего. "
+                        f"Добавьте: /totp {email_addr} <ключ>")
+            if totp.verify(secret, code):
+                return f"✅ Ключ {email_addr} рабочий: код {code} подошёл."
+            current, left = totp.fresh_code(secret, min_remaining=0, max_wait=0)
+            return (f"❌ Код {code} не подошёл к ключу {email_addr}. Сейчас по этому ключу: "
+                    f"{current} (ещё ~{left} с). Если и он не принимается — ключ сохранён неверно "
+                    f"или 2FA на аккаунте перенастроена.")
+        if not secret:
+            return (f"У {email_addr} нет 2FA-ключа.\nДобавьте: /totp {email_addr} <ключ с 2fa.cn>\n"
+                    f"или строкой: /addacc {email_addr}|пароль_от_chatgpt|2fa:КЛЮЧ")
+        current, left = totp.fresh_code(secret, min_remaining=0, max_wait=0)
+        return (f"🔐 {email_addr}\n2FA-ключ: {totp.describe(secret)}\n"
+                f"Текущий код: {current} (действует ещё ~{left} с)\n"
+                f"Покупателю код выдаётся один раз — по его слову «код» в чате FunPay.\n"
+                f"Проверить ключ: /totp {email_addr} <код со страницы входа>")
 
     # ---------------- Завершение / отзыв ----------------
 
@@ -371,6 +577,14 @@ class RentalEngine:
                     "Active sessions → Log out all (или смените пароль аккаунта). "
                     "Если смена пароля уже была — восстановите доступ через почту и выполните "
                     "/rotate &lt;email&gt; &lt;новый пароль&gt;.")
+        code_state = {
+            "totp": "выдан покупателю один раз (2FA-код)",
+            "email": "выдан покупателю один раз (код из письма)",
+        }.get(rental.get("code_source") or "", "не выдавался")
+        msg += f"\nКод входа: {code_state}."
+        if account and (account.get("totp_secret") or "").strip():
+            msg += ("\n🔐 Аккаунт защищён 2FA: повторно код не выдаётся, поэтому войти заново "
+                    "покупатель не сможет — секрет ключа хранится только у бота.")
         self.notify_admin(msg)
         log.info("rental %s ended (%s), kick_ok=%s: %s", oid, reason, kick_ok, detail)
 
@@ -459,8 +673,13 @@ class RentalEngine:
     # ---------------- Импорт списка аккаунтов ----------------
 
     @staticmethod
-    def import_accounts_file(path) -> tuple[int, int]:
-        """Формат строки: email|password|mail_app_password[|imap_host][|session_token]"""
+    def import_accounts_file(path, details: list | None = None) -> tuple[int, int]:
+        """
+        Импорт списка аккаунтов из файла. Строки:
+          email|пароль_от_chatgpt|секрет_2fa.cn                       (код считает бот)
+          email|пароль_от_chatgpt|пароль_приложения_почты[|imap_host][|session_token]
+        details — если передан список, в него добавляются описания распознанных строк.
+        """
         added = updated = 0
         try:
             lines = open(path, encoding="utf-8-sig").read().splitlines()
@@ -470,38 +689,41 @@ class RentalEngine:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            parts = [p.strip() for p in line.split("|")]
-            if len(parts) < 2 or "@" not in parts[0]:
+            acc = parse_account_line(line)
+            if not acc:
                 log.warning("Пропущена строка аккаунта (формат): %s", line[:40])
+                if details is not None:
+                    details.append("⚠️ пропущено (формат): " + line[:40])
                 continue
-            email_addr, password = parts[0], parts[1]
-            mail_password = parts[2] if len(parts) > 2 else ""
-            imap_host = parts[3] if len(parts) > 3 else ""
-            session_token = parts[4] if len(parts) > 4 else ""
-            if db.add_account(email_addr, password, mail_password, imap_host, session_token):
-                added += 1
-            else:
-                updated += 1
+            is_new = save_parsed_account(acc)
+            added += int(is_new)
+            updated += int(not is_new)
+            log.info("Аккаунт %s: %s", "+" if is_new else "~", account_summary(acc))
+            if details is not None:
+                details.append(("＋ " if is_new else "↻ ") + account_summary(acc))
         return added, updated
 
 
-def add_accounts_text(text: str) -> tuple[int, int, int]:
-    """Добавляет аккаунты из одной или нескольких строк. Возвращает (добавлено, обновлено, пропущено)."""
+def add_accounts_text(text: str, details: list | None = None) -> tuple[int, int, int]:
+    """
+    Добавляет аккаунты из одной или нескольких строк. Возвращает (добавлено, обновлено, пропущено).
+    Формат строки — см. parse_account_line (поддерживается и 2FA-ключ, и пароль почты).
+    """
     added = updated = skipped = 0
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 2 or "@" not in parts[0]:
+        acc = parse_account_line(line)
+        if not acc:
             skipped += 1
+            if details is not None:
+                details.append("⚠️ пропущено (формат): " + line[:40])
             continue
-        email_addr, password = parts[0], parts[1]
-        mail_password = parts[2] if len(parts) > 2 else ""
-        imap_host = parts[3] if len(parts) > 3 else ""
-        session_token = parts[4] if len(parts) > 4 else ""
-        if db.add_account(email_addr, password, mail_password, imap_host, session_token):
-            added += 1
-        else:
-            updated += 1
+        is_new = save_parsed_account(acc)
+        added += int(is_new)
+        updated += int(not is_new)
+        log.info("Аккаунт %s: %s", "+" if is_new else "~", account_summary(acc))
+        if details is not None:
+            details.append(("＋ " if is_new else "↻ ") + account_summary(acc))
     return added, updated, skipped

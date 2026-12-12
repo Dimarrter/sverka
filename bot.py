@@ -28,6 +28,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import db
 import engine as engine_mod
+import totp
 from config import (
     ACCOUNTS_FILE, ADMIN_ID, BOT_TOKEN, FUNPAY_GOLDEN_KEY, FUNPAY_POLL_INTERVAL,
     FUNPAY_USER_AGENT, TELEGRAM_PROXY, WARN_BEFORE_MINUTES,
@@ -182,30 +183,42 @@ async def screen(page, user, admin):
         for a in db.list_accounts():
             busy = a["busy_order"]
             mark = "🔴" if busy else ("🟢" if a["enabled"] else "⚪")
-            mail = "почта✓" if a["mail_password"] else "почта✗"
+            code = "2fa✓" if a.get("totp_secret") else ("почта✓" if a["mail_password"] else "код✗")
             tok = "token✓" if a["session_token"] else "token✗"
-            line = f"{mark} {escape(a['email'])} · {a['mode']} · {mail} · {tok}"
+            line = f"{mark} {escape(a['email'])} · {a['mode']} · {code} · {tok}"
             if busy:
                 line += f" · #{busy} до {engine_mod.fmt_ends(a['busy_until'])}"
             text += "\n" + line
-        text += ("\n\nДобавление: /addacc email|пароль|пароль_приложения_почты"
+        text += ("\n\nДобавление: <code>/addacc email|пароль_от_chatgpt|ключ_2fa.cn</code>"
+                 "\nили <code>/addacc email|пароль|пароль_приложения_почты</code>"
                  "\n(можно вставить несколько строк сразу)."
                  "\nИли строками в accounts.txt и /import. Токен для отзыва: /token email token"
-                 "\nПосле аренды смените пароль: /rotate email новый_пароль")
+                 "\nКод 2FA аккаунта: /totp email · После аренды смените пароль: /rotate email пароль")
         rows = [[button("＋ Добавить", "add"), button("Обновить", "stock")], [button("Импорт accounts.txt", "import")]]
     elif page == "add" and admin:
-        text = ("<b>＋ Добавление аккаунта</b>\n\nМожно вставить сразу список — один аккаунт в строке:\n"
+        text = ("<b>＋ Добавление аккаунта</b>\n\nМожно вставить сразу список — один аккаунт в строке.\n\n"
+                "<b>Аккаунт с 2FA</b> (код считает бот):\n"
+                "<code>email|пароль_от_chatgpt|ключ_для_2fa.cn</code>\n\n"
+                "<b>Аккаунт с кодом из письма</b>:\n"
                 "<code>email|пароль|пароль_приложения_почты</code>\n"
                 "опционально: <code>|imap_host|session_token</code>\n\n"
-                "Пароль приложения почты нужен для одноразовой выдачи кода входа. "
+                "Третье поле распознаётся само: ключ 2FA — заглавные буквы/цифры 2-7 длиной 16+ "
+                "(как показывает 2fa.cn). Если сомневаетесь — пометьте поле: "
+                "<code>2fa:КЛЮЧ</code> или <code>mail:ПАРОЛЬ</code>.\n"
+                "Код входа выдаётся покупателю <b>один раз</b> на заказ. "
                 "Сообщение с данными будет удалено из чата.")
         rows = [[button("‹ Аккаунты", "stock")]]
     elif page == "active" and admin:
         rentals = db.all_active_rentals()
         text = "<b>⏳ Активные аренды</b>"
         for r in rentals:
+            if r["code_sent"]:
+                code_label = {"totp": "код выдан (2FA)", "email": "код выдан (письмо)"}.get(
+                    r.get("code_source") or "", "код выдан")
+            else:
+                code_label = "код не выдан"
             text += (f"\n#{r['funpay_order_id']} · {escape(r['buyer_name'])} · {escape(r['email'])}"
-                     f"\nосталось {fmt_left(r['ends_at'] - now)} · код {'выдан' if r['code_sent'] else 'не выдан'}")
+                     f"\nосталось {fmt_left(r['ends_at'] - now)} · {code_label}")
             rows.append([button(f"⛔ Завершить #{r['funpay_order_id']}", "endconfirm:" + r["funpay_order_id"])])
         if not rentals:
             text += "\nАктивных аренд нет."
@@ -216,9 +229,11 @@ async def screen(page, user, admin):
         rows = [[button("Да, завершить", "end:" + oid), button("Отмена", "active")]]
     elif page == "stats" and admin:
         s = db.stats()
+        no_code = f" · ⚠️ без способа выдачи кода: {s['no_code_accounts']}" if s["no_code_accounts"] else ""
         text = (f"<b>📊 Статистика</b>\n\nАккаунтов: {s['accounts']} (свободно {s['free']})\n"
+                f"· с ключом 2FA: {s['totp_accounts']} · с почтой: {s['mail_accounts']}{no_code}\n"
                 f"Активных аренд: {s['active']}\nВсего аренд: {s['total']} · часов: {s['hours']:g}\n"
-                f"Кодов выдано: {s['codes']}\n"
+                f"Кодов выдано: {s['codes']} (2FA: {s['codes_totp']} · из письма: {s['codes_email']})\n"
                 f"Отзывов сессий: ✅ {s['kicked_ok']} · ⚠️ вручную {s['kick_fail']}")
         rows = [[button("Обновить", "stats")]]
     elif page == "health" and admin:
@@ -231,11 +246,18 @@ async def screen(page, user, admin):
                 f"предупреждение за {WARN_BEFORE_MINUTES} мин.")
         rows = [[button("Обновить", "health")]]
     elif page == "import" and admin:
-        added, updated = engine_mod.RentalEngine.import_accounts_file(ACCOUNTS_FILE)
+        details: list = []
+        added, updated = await asyncio.to_thread(
+            lambda: engine_mod.RentalEngine.import_accounts_file(ACCOUNTS_FILE, details))
         delivered = await asyncio.to_thread(engine.retry_pending, True)
         text = (f"<b>Импорт accounts.txt</b>\nДобавлено: {added}, обновлено: {updated}.")
         if delivered:
             text += f"\nАвтовыдача из очереди: {', '.join('#' + o for o in delivered)}."
+        if details:
+            shown = details[:30]
+            text += "\n\nРаспознано:\n" + "\n".join(escape(d) for d in shown)
+            if len(details) > len(shown):
+                text += f"\n… и ещё {len(details) - len(shown)}"
         rows = [[button("‹ Аккаунты", "stock")]]
     else:
         text = "Раздел недоступен."
@@ -287,6 +309,33 @@ async def navigate(query: CallbackQuery):
             raise
 
 
+async def add_accounts_and_report(m: Message, raw_text: str):
+    """
+    Добавляет аккаунты из текста (можно списком), удаляет сообщение с паролями/ключами
+    и показывает, как бот распознал каждое поле: 2FA-ключ, почта, imap, token.
+    """
+    details: list = []
+    added, updated, skipped = await asyncio.to_thread(
+        lambda: engine_mod.add_accounts_text(raw_text, details))
+    try:
+        await m.delete()  # убираем сообщение с паролями и ключами 2FA
+    except Exception:
+        pass
+    result = f"✅ Аккаунты: добавлено {added}, обновлено {updated}"
+    if skipped:
+        result += f", пропущено {skipped}"
+    if added:
+        delivered = await asyncio.to_thread(engine.retry_pending, True)
+        if delivered:
+            result += f". Автовыдача из очереди: {', '.join('#' + o for o in delivered)}"
+    if details:
+        shown = details[:30]
+        result += "\n\nРаспознано:\n" + "\n".join(escape(d) for d in shown)
+        if len(details) > len(shown):
+            result += f"\n… и ещё {len(details) - len(shown)}"
+    await m.answer(result[:4000], parse_mode="HTML")
+
+
 @router.message(Command("addacc", "accounts", "rentals", "stats", "import", "health"))
 async def admin_command(m: Message, command: CommandObject):
     global pending_input
@@ -300,19 +349,7 @@ async def admin_command(m: Message, command: CommandObject):
             await m.answer(**await screen("add", ADMIN_ID, True))
             return
         pending_input = None  # данные пришли в самой команде — режим ожидания не нужен
-        added, updated, skipped = await asyncio.to_thread(engine_mod.add_accounts_text, args)
-        try:
-            await m.delete()  # убираем сообщение с паролями
-        except Exception:
-            pass
-        result = f"✅ Аккаунты: добавлено {added}, обновлено {updated}"
-        if skipped:
-            result += f", пропущено {skipped}"
-        if added:
-            delivered = await asyncio.to_thread(engine.retry_pending, True)
-            if delivered:
-                result += f". Автовыдача из очереди: {', '.join('#' + o for o in delivered)}"
-        await m.answer(result, parse_mode="HTML")
+        await add_accounts_and_report(m, args)
         return
     pending_input = None
     page = {"accounts": "stock", "rentals": "active", "stats": "stats",
@@ -338,6 +375,54 @@ async def cmd_token(m: Message, command: CommandObject):
     except Exception:
         pass
     await m.answer(("✅ Токен обновлён: " if ok else "Аккаунт не найден: ") + escape(email_addr))
+
+
+@router.message(Command("totp", "otp"))
+async def cmd_totp(m: Message, command: CommandObject):
+    """
+    Секрет 2FA (TOTP) — тот ключ, который вводят на 2fa.cn, чтобы получить код.
+    /totp email        — показать текущий код аккаунта (ручная помощь покупателю);
+    /totp email КЛЮЧ   — сохранить/обновить ключ;
+    /totp email 123456 — проверить ключ кодом, который просит страница входа.
+    """
+    if not is_admin(m):
+        return
+    args = (command.args or "").split(None, 1)
+    if not args:
+        await m.answer("2FA-ключ (TOTP) — секрет, который вы вставляете на 2fa.cn, чтобы получить код.\n\n"
+                       "/totp email — текущий код аккаунта\n"
+                       "/totp email КЛЮЧ — сохранить/обновить ключ\n"
+                       "/totp email 123456 — проверить ключ кодом со страницы входа\n\n"
+                       "Аккаунт целиком: /addacc email|пароль_от_chatgpt|КЛЮЧ_2FA\n"
+                       "Бот выдаёт этот код покупателю ОДИН раз на заказ.")
+        return
+    email_addr = args[0].strip()
+    value = " ".join(args[1].split()) if len(args) > 1 else ""
+    if not value or (value.isdigit() and len(value) in (6, 8)):
+        result = await asyncio.to_thread(engine.admin_totp, email_addr, value)
+        await m.answer(escape(result))
+        return
+    secret = totp.normalize_secret(value)
+    if not totp.is_valid_secret(secret):
+        await m.answer("Не похоже на ключ 2FA: нужны только буквы A-Z и цифры 2-7, длина от 16 "
+                       "(например JBSWY3DPEHPK3PXP), либо ссылка otpauth://…\n"
+                       "Если это пароль приложения почты — добавьте строкой: /addacc "
+                       + escape(email_addr) + "|пароль|mail:" + escape(value))
+        return
+    ok = db.update_account(email_addr, totp_secret=secret)
+    try:
+        await m.delete()  # убираем сообщение с ключом
+    except Exception:
+        pass
+    if not ok:
+        await m.answer("Аккаунт не найден: " + escape(email_addr)
+                       + "\nДобавьте целиком: /addacc " + escape(email_addr) + "|пароль|2fa:"
+                       + escape(secret))
+        return
+    code, left = totp.fresh_code(secret, min_remaining=0, max_wait=0)
+    await m.answer(f"✅ 2FA-ключ сохранён: {escape(email_addr)} · {escape(totp.describe(secret))}\n"
+                   f"Текущий код: {code} (действует ещё ~{left} с)\n"
+                   f"Покупателю код выдаётся один раз — по слову «код» в чате FunPay.")
 
 
 @router.message(Command("rotate"))
@@ -439,20 +524,8 @@ async def admin_input(m: Message):
     if not is_admin(m) or not pending_input or m.text.startswith("/"):
         return
     if pending_input == "add":
-        added, updated, skipped = await asyncio.to_thread(engine_mod.add_accounts_text, m.text.strip())
         pending_input = None
-        try:
-            await m.delete()
-        except Exception:
-            pass
-        result = f"✅ Аккаунты: добавлено {added}, обновлено {updated}"
-        if skipped:
-            result += f", пропущено {skipped}"
-        if added:
-            delivered = await asyncio.to_thread(engine.retry_pending, True)
-            if delivered:
-                result += f". Автовыдача из очереди: {', '.join('#' + o for o in delivered)}"
-        await m.answer(result, parse_mode="HTML")
+        await add_accounts_and_report(m, m.text.strip())
 
 
 # ---------------- фоновые задачи ----------------
