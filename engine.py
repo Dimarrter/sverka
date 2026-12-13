@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from html import escape
 
 import db
@@ -17,11 +18,26 @@ import openai_auth as oa
 import totp
 from config import (
     AUTO_DELIVERY, DEFAULT_RENT_MINUTES, EXTEND_SAME_BUYER, FUNPAY_TITLE_MAP,
-    FUNPAY_TITLE_SECONDS, MAX_RENT_HOURS, PENDING_RETRY_SECONDS,
+    FUNPAY_TITLE_SECONDS, LOGIN_REVOKE_AT_END, MAX_RENT_HOURS, PENDING_RETRY_SECONDS,
     RENT_KEYWORDS, SECURITY_CHECK_MINUTES, TZ_OFFSET_HOURS, WARN_BEFORE_MINUTES,
 )
 
 log = logging.getLogger("engine")
+
+
+def _run_coro(coro):
+    """
+    Запуск async-шага входа/отзыва из синхронного потока движка. Если вызов уже
+    внутри event loop (bot.py гоняет tick() через to_thread — там его нет, но
+    прямые админ-вызовы бывают в loop), крутим отдельным потоком с новым loop,
+    чтобы не словать «This event loop is already running».
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        return ex.submit(lambda: asyncio.run(coro)).result()
 
 HOURS_RE = re.compile(r"(?<![\d.,-])(\d{1,2})\s*(?:ч(?:ас(?:а|ов)?)?|hours?|h)\b", re.I)
 CODE_WORDS = {"код", "!код", "/код", "code", "!code", "/code"}
@@ -553,16 +569,42 @@ class RentalEngine:
         return _get_code
 
     def _revoke_access(self, account: dict | None) -> tuple[bool, bool, str, str]:
-        """Без подтверждения нельзя очищать токен или снимать карантин.
+        """
+        Закрыть доступ покупателю. Порядок:
+          1) отзыв сохранённым session-token (если он есть);
+          2) если токен мёртв/не задан и включён LOGIN_REVOKE_AT_END — бот сам
+             входит по логину/паролю (+2FA) и отзывает ВСЕ сессии свежим токеном
+             (спасает, когда покупатель «выкинул» сессию владельца, не сменив пароль);
+          3) ничего не подтвердилось → (False, False): engine отправит аккаунт в карантин.
 
-        >>> RentalEngine._revoke_access(None, {"session_token": "dummy"})[:2]
-        (False, False)
-        >>> RentalEngine._revoke_access(None, {})[:2]
+        >>> RentalEngine._revoke_access(None, None)[:2]
         (False, False)
         """
         if account is None:
             return False, False, "Аккаунт не найден в базе", ""
-        return False, False, oa.session_logout_notice(account.get("session_token")), ""
+        token = (account.get("session_token") or "").strip()
+        if token:
+            try:
+                ok, detail = _run_coro(oa.revoke_all_sessions(token))
+            except Exception as e:
+                ok, detail = False, f"исключение при отзыве: {type(e).__name__}: {str(e)[:120]}"
+            if ok:
+                return True, True, detail, "session-token"
+        else:
+            ok, detail = False, oa.session_logout_notice("")
+        if not LOGIN_REVOKE_AT_END:
+            return False, False, detail, ""
+        get_code = self._mk_email_code_cb(account)
+        try:
+            ok2, detail2 = _run_coro(oa.login_and_revoke_all(
+                account["email"], account.get("password", ""),
+                account.get("totp_secret", ""), get_email_code=get_code))
+        except Exception as e:
+            ok2, detail2 = False, f"исключение при вход-фолбэке: {type(e).__name__}: {str(e)[:120]}"
+        if ok2:
+            return True, True, detail2, "login+revoke"
+        base = detail if token else "session-token не задан"
+        return False, False, f"{base} | вход-фолбэк: {detail2}", "login+revoke"
 
     def _end_rental(self, rental: dict, reason: str):
         account = db.account_by_id(rental["account_id"])
@@ -572,6 +614,10 @@ class RentalEngine:
         if account and not kick_ok:
             db.set_quarantine(account["email"], True,
                               f"{reason} #{oid}: отзыв сессий не подтверждён — {detail[:180]}")
+        if account and kick_ok and (account.get("session_token") or "").strip():
+            # старый токен мёртв/израсходован — чистим, чтобы следующий цикл
+            # не тратил попытку отзыва на заведомо неживую cookie
+            db.update_account(account["email"], session_token="")
         db.finish_rental(rental["id"], kicked, kick_ok, reason)
 
         buyer_notified = True
@@ -631,19 +677,26 @@ class RentalEngine:
         if account.get("session_token"):
             db.update_account(email_addr, session_token="")
         db.set_quarantine(email_addr, False)
-        return ("Принято ручное подтверждение завершения сессий. Карантин снят. "
+        return ("🔓 Принято ручное подтверждение завершения сессий. Карантин снят. "
                 "Сохранённый session-token сброшен. При необходимости обновите его.")
 
     def admin_revoke(self, email_addr: str) -> str:
-        """Запрос ручного завершения сессий без снятия карантина."""
+        """Ручной отзыв сессий: бот сам входит по логину/паролю (+2FA) и закрывает
+        все сессии. При подтверждённом отзыве карантин снимается автоматически."""
         account = db.account_by_email(email_addr)
         if not account:
             return "Аккаунт не найден: " + email_addr
         if any(r["account_id"] == account["id"] for r in db.all_active_rentals()):
             return "На аккаунте активная аренда. Сначала завершите её (/end …)."
-        db.set_quarantine(email_addr, True, "Отзыв всех сессий не подтверждён")
-        return (oa.session_logout_notice(account.get("session_token")) +
-                " Аккаунт в карантине. Только после проверки выполните /release " + email_addr)
+        kicked, kick_ok, detail, via = self._revoke_access(account)
+        if kick_ok:
+            db.update_account(email_addr, session_token="")
+            db.set_quarantine(email_addr, False)
+            return (f"✅ Все сессии отозваны (через {via or 'session-token'}): "
+                    f"{detail[:300]}. Карантин снят, аккаунт снова в обороте.")
+        db.set_quarantine(email_addr, True, f"/revoke: отзыв не подтверждён — {detail[:180]}")
+        return (f"{detail}\nАккаунт в карантине. Только после проверки выполните /release "
+                + email_addr)
 
     def admin_end(self, order_id: str) -> str:
         rental = db.rental_by_order(order_id)

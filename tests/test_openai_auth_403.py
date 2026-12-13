@@ -276,18 +276,25 @@ def test_no_secrets_in_logs():
     assert jwt not in oa._redact("bearer " + jwt)
 
 
-@pytest.mark.parametrize("force", [False, True])
-def test_interactive_login_required(force, monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("Unexpected HTTP request or code prompt")
-
-    monkeypatch.setattr(oa.aiohttp, "ClientSession", forbidden)
-    args = ("a@b.c", PASSWORD, "dummy", forbidden)
-    token, detail = asyncio.run(oa.login_get_session_token(*args, force=force))
-    assert not token and "интерактивный вход" in detail
-    ok, detail = asyncio.run(oa.login_and_revoke_all(*args, force=force))
-    assert ok is False and "не подтверждён" in detail
+def test_session_logout_notice_offline():
+    """Без токена отзыв не пытается сетоваться: сразу честное «не задан»."""
+    ok, detail = asyncio.run(oa.revoke_all_sessions(""))
+    assert ok is False and "session-token не задан" in detail
     assert PASSWORD not in detail
+
+
+def test_login_chain_offline_no_network():
+    """Креденшелы не уходят наружу при недоступном csrf (офлайн-среда CI):
+    вход возвращает ошибку сети/конфига, а не токен."""
+    old = oa.OPENAI_PROXY
+    try:
+        oa.OPENAI_PROXY = "http://127.0.0.1:9"   # заведомо мёртвый прокси
+        token, detail = asyncio.run(oa.login_get_session_token(
+            "a@b.c", PASSWORD, totp_secret="JBSWY3DPEHPK3PXP"))
+        assert token == "" and detail
+        assert PASSWORD not in detail and "JBSWY3DPEHPK3PXP" not in detail
+    finally:
+        oa.OPENAI_PROXY = old
 
 
 if __name__ == "__main__":
