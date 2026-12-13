@@ -5,7 +5,8 @@ from pathlib import Path
 
 class RunnerDiagnostic(logging.Filter):
     def filter(self, record):
-        error = sys.exc_info()[1]
+        info = record.exc_info
+        error = info[1] if info and info[1] is not None else sys.exc_info()[1]
         if record.levelno >= logging.ERROR and error is not None:
             tb = error.__traceback__
             while tb and tb.tb_next:
@@ -19,5 +20,5 @@ class RunnerDiagnostic(logging.Filter):
                 location += f" (HTTP {status})"
             record.msg = f"Ошибка получения событий: {type(error).__name__}{location}"
             record.args = ()
-            record.exc_info = record.exc_text = None
+            record.exc_info = record.exc_text = record.stack_info = None
         return True
