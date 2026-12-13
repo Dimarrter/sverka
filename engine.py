@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
@@ -568,56 +569,122 @@ class RentalEngine:
             return ""
         return _get_code
 
+    @dataclass
+    class _RevokeOutcome:
+        kicked: bool
+        kick_ok: bool
+        detail: str
+        via: str
+        session_was_killed: bool = False
+        restored_token: str = ""
+        restore_detail: str = ""
+
+    def _revoke_and_restore(self, account: dict | None, *, force: bool = False) -> "_RevokeOutcome":
+        """
+        Полный цикл отзыва доступа и возврата сессии бота:
+          1) если сохранён session-token — проверяем его живость и отзываем сессии;
+          2) если токен мёртв (покупатель удалил сессию бота) или не задан и включён
+             LOGIN_REVOKE_AT_END — бот сам входит по email/паролю (+2FA) по HTTP и
+             подтверждённо отзывает все сессии;
+          3) если покупатель именно удалил сохранённую сессию бота и кик подтверждён —
+             бот выполняет повторный HTTP-вход (с ожиданием нового окна 2FA) и возвращает
+             живую сессию обратно в базу;
+          4) если отзыв не подтверждён — kick_ok=False (аккаунт уйдёт в карантин).
+        """
+        if account is None:
+            return self._RevokeOutcome(False, False, "Аккаунт не найден в базе", "")
+        token = (account.get("session_token") or "").strip()
+        get_code = self._mk_email_code_cb(account)
+
+        async def _flow() -> RentalEngine._RevokeOutcome:
+            session_was_killed = False
+            if token:
+                oa.reset_last_revoke_state()
+                try:
+                    ok, detail = await oa.revoke_all_sessions(token)
+                except Exception as e:
+                    ok, detail = False, f"исключение при отзыве: {type(e).__name__}: {str(e)[:120]}"
+                if ok:
+                    return self._RevokeOutcome(True, True, detail, "session-token")
+                if oa.is_session_dead_result(detail):
+                    session_was_killed = True
+            else:
+                ok, detail = False, oa.session_logout_notice("")
+
+            if not LOGIN_REVOKE_AT_END:
+                return self._RevokeOutcome(
+                    False, False, detail, "", session_was_killed=session_was_killed
+                )
+
+            oa.reset_last_totp_used()
+            try:
+                ok2, detail2 = await oa.login_and_revoke_all(
+                    account["email"], account.get("password", ""),
+                    account.get("totp_secret", ""), get_email_code=get_code, force=force
+                )
+            except Exception as e:
+                ok2, detail2 = False, f"исключение при вход-фолбэке: {type(e).__name__}: {str(e)[:120]}"
+            used_totp = oa.last_totp_used()
+
+            if not ok2:
+                base = detail if token else "session-token не задан"
+                return self._RevokeOutcome(
+                    False, False, f"{base} | вход-фолбэк: {detail2}", "login+revoke",
+                    session_was_killed=session_was_killed,
+                )
+
+            restored_token = ""
+            restore_detail = ""
+            if session_was_killed:
+                try:
+                    restored_token, restore_detail = await oa.restore_bot_session(
+                        account["email"], account.get("password", ""),
+                        account.get("totp_secret", ""), get_email_code=get_code,
+                        force=force, avoid_totp_code=used_totp,
+                    )
+                except Exception as e:
+                    restored_token = ""
+                    restore_detail = f"исключение при восстановлении сессии: {type(e).__name__}: {str(e)[:120]}"
+
+            return self._RevokeOutcome(
+                True, True, detail2, "login+revoke",
+                session_was_killed=session_was_killed,
+                restored_token=restored_token,
+                restore_detail=restore_detail,
+            )
+
+        return _run_coro(_flow())
+
     def _revoke_access(self, account: dict | None) -> tuple[bool, bool, str, str]:
         """
-        Закрыть доступ покупателю. Порядок:
-          1) отзыв сохранённым session-token (если он есть);
-          2) если токен мёртв/не задан и включён LOGIN_REVOKE_AT_END — бот сам
-             входит по логину/паролю (+2FA) и отзывает ВСЕ сессии свежим токеном
-             (спасает, когда покупатель «выкинул» сессию владельца, не сменив пароль);
-          3) ничего не подтвердилось → (False, False): engine отправит аккаунт в карантин.
+        Закрыть доступ покупателю. Совместимая обёртка над _revoke_and_restore.
 
         >>> RentalEngine._revoke_access(None, None)[:2]
         (False, False)
         """
         if account is None:
             return False, False, "Аккаунт не найден в базе", ""
-        token = (account.get("session_token") or "").strip()
-        if token:
-            try:
-                ok, detail = _run_coro(oa.revoke_all_sessions(token))
-            except Exception as e:
-                ok, detail = False, f"исключение при отзыве: {type(e).__name__}: {str(e)[:120]}"
-            if ok:
-                return True, True, detail, "session-token"
-        else:
-            ok, detail = False, oa.session_logout_notice("")
-        if not LOGIN_REVOKE_AT_END:
-            return False, False, detail, ""
-        get_code = self._mk_email_code_cb(account)
-        try:
-            ok2, detail2 = _run_coro(oa.login_and_revoke_all(
-                account["email"], account.get("password", ""),
-                account.get("totp_secret", ""), get_email_code=get_code))
-        except Exception as e:
-            ok2, detail2 = False, f"исключение при вход-фолбэке: {type(e).__name__}: {str(e)[:120]}"
-        if ok2:
-            return True, True, detail2, "login+revoke"
-        base = detail if token else "session-token не задан"
-        return False, False, f"{base} | вход-фолбэк: {detail2}", "login+revoke"
+        outcome = self._revoke_and_restore(account)
+        return outcome.kicked, outcome.kick_ok, outcome.detail, outcome.via
 
     def _end_rental(self, rental: dict, reason: str):
         account = db.account_by_id(rental["account_id"])
         oid = rental["funpay_order_id"]
-        kicked, kick_ok, detail, via = self._revoke_access(account)
+        had_token = bool(account and (account.get("session_token") or "").strip())
+        outcome = self._revoke_and_restore(account)
+        kicked, kick_ok, detail, via = outcome.kicked, outcome.kick_ok, outcome.detail, outcome.via
         # До завершения записи аккаунт должен быть исключён из повторной выдачи.
         if account and not kick_ok:
             db.set_quarantine(account["email"], True,
                               f"{reason} #{oid}: отзыв сессий не подтверждён — {detail[:180]}")
-        if account and kick_ok and (account.get("session_token") or "").strip():
-            # старый токен мёртв/израсходован — чистим, чтобы следующий цикл
-            # не тратил попытку отзыва на заведомо неживую cookie
-            db.update_account(account["email"], session_token="")
+        if account and kick_ok:
+            if outcome.restored_token:
+                # Покупатель удалил сессию бота — сохраняем свежую восстановленную cookie.
+                db.update_account(account["email"], session_token=outcome.restored_token)
+            elif had_token:
+                # Старый токен мёртв/израсходован — чистим, чтобы следующий цикл
+                # не тратил попытку отзыва на заведомо неживую cookie.
+                db.update_account(account["email"], session_token="")
         db.finish_rental(rental["id"], kicked, kick_ok, reason)
 
         buyer_notified = True
@@ -638,6 +705,15 @@ class RentalEngine:
         msg = (f"{head} · {escape(rental['buyer_name'])} · {escape(email_addr)}.\n"
                f"Отзыв сессий: {'✅ успешно' if kick_ok else '⚠️ не подтверждён'}"
                + (f" (через {via})" if via else "") + f" — {escape(detail)}.")
+        if account and kick_ok and outcome.session_was_killed:
+            if outcome.restored_token:
+                msg += "\n🔄 Сессия бота была удалена покупателем — восстановлена и сохранена в базе."
+            else:
+                msg += (f"\n⚠️ Сессия бота была удалена покупателем, но восстановить её не удалось "
+                        f"({escape(outcome.restore_detail[:200])}). Обновите токен: /token {escape(email_addr)} <token>.")
+        elif account and kick_ok and had_token and not outcome.restored_token:
+            msg += (f"\nℹ️ Использованный session-token сброшен — при необходимости обновите токен: "
+                    f"/token {escape(email_addr)} <token>.")
         if rental["chat_id"] and not buyer_notified:
             msg += ("\n⚠️ Сообщение покупателю в чат FunPay НЕ ушло — напишите ему вручную, "
                     "что аренда окончена.")
@@ -657,7 +733,8 @@ class RentalEngine:
             msg += ("\n🔐 Аккаунт защищён 2FA: повторно код не выдаётся, поэтому войти заново "
                     "покупатель не сможет — секрет ключа хранится только у бота.")
         self.notify_admin(msg)
-        log.info("rental %s ended (%s), kick_ok=%s", oid, reason, kick_ok)
+        log.info("rental %s ended (%s), kick_ok=%s, restored=%s",
+                 oid, reason, kick_ok, bool(outcome.restored_token))
 
     def on_refund(self, order_id: str):
         rental = db.rental_by_order(order_id)
@@ -681,21 +758,31 @@ class RentalEngine:
                 "Сохранённый session-token сброшен. При необходимости обновите его.")
 
     def admin_revoke(self, email_addr: str) -> str:
-        """Ручной отзыв сессий: бот сам входит по логину/паролю (+2FA) и закрывает
-        все сессии. При подтверждённом отзыве карантин снимается автоматически."""
+        """Ручной отзыв сессий: бот проверяет сохранённый токен, при необходимости сам
+        входит по логину/паролю (+2FA) и закрывает все сессии. Если прежняя сессия бота
+        была удалена покупателем — восстанавливает и сохраняет новую. При подтверждённом
+        отзыве карантин снимается автоматически."""
         account = db.account_by_email(email_addr)
         if not account:
             return "Аккаунт не найден: " + email_addr
         if any(r["account_id"] == account["id"] for r in db.all_active_rentals()):
             return "На аккаунте активная аренда. Сначала завершите её (/end …)."
-        kicked, kick_ok, detail, via = self._revoke_access(account)
-        if kick_ok:
-            db.update_account(email_addr, session_token="")
+        outcome = self._revoke_and_restore(account, force=True)
+        if outcome.kick_ok:
+            if outcome.restored_token:
+                db.update_account(email_addr, session_token=outcome.restored_token)
+                session_note = " Удалённая сессия бота восстановлена и сохранена."
+            else:
+                db.update_account(email_addr, session_token="")
+                session_note = (
+                    f" Сессию бота восстановить не удалось: {outcome.restore_detail[:180]}."
+                    if outcome.session_was_killed else ""
+                )
             db.set_quarantine(email_addr, False)
-            return (f"✅ Все сессии отозваны (через {via or 'session-token'}): "
-                    f"{detail[:300]}. Карантин снят, аккаунт снова в обороте.")
-        db.set_quarantine(email_addr, True, f"/revoke: отзыв не подтверждён — {detail[:180]}")
-        return (f"{detail}\nАккаунт в карантине. Только после проверки выполните /release "
+            return (f"✅ Все сессии отозваны (через {outcome.via or 'session-token'}): "
+                    f"{outcome.detail[:300]}.{session_note} Карантин снят, аккаунт снова в обороте.")
+        db.set_quarantine(email_addr, True, f"/revoke: отзыв не подтверждён — {outcome.detail[:180]}")
+        return (f"{outcome.detail}\nАккаунт в карантине. Только после проверки выполните /release "
                 + email_addr)
 
     def admin_end(self, order_id: str) -> str:

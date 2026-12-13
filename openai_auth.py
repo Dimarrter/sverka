@@ -11,6 +11,7 @@
 а почта покупателю не передаётся. Код входа из письма бот выдаёт один раз.
 """
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -20,6 +21,57 @@ from datetime import datetime, timezone
 
 import aiohttp
 import yarl
+
+try:
+    from aiohttp_socks import (
+        ProxyConnectionError as _SocksProxyConnectionError,
+        ProxyError as _SocksProxyError,
+        ProxyTimeoutError as _SocksProxyTimeoutError,
+    )
+    _NETWORK_ERRORS = (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+        OSError,
+        _SocksProxyError,
+        _SocksProxyConnectionError,
+        _SocksProxyTimeoutError,
+    )
+except ImportError:
+    _NETWORK_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+
+_LAST_ACCESS_TOKEN: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_openai_last_access_token", default=""
+)
+_LAST_REVOKE_STATE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_openai_last_revoke_state", default=""
+)
+_LAST_TOTP_USED: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_openai_last_totp_used", default=""
+)
+_totp_sleep = asyncio.sleep
+
+
+def reset_last_revoke_state() -> None:
+    _LAST_REVOKE_STATE.set("")
+
+
+def last_revoke_state() -> str:
+    return _LAST_REVOKE_STATE.get("")
+
+
+def is_session_dead_result(detail: str = "") -> bool:
+    if _LAST_REVOKE_STATE.get("") == "session_dead":
+        return True
+    low = (detail or "").lower()
+    return "недействителен" in low or "сессия неактивна" in low
+
+
+def reset_last_totp_used() -> None:
+    _LAST_TOTP_USED.set("")
+
+
+def last_totp_used() -> str:
+    return _LAST_TOTP_USED.get("")
 
 import totp
 from config import OPENAI_PROXY, OPENAI_TIMEOUT, PROXY_SCHEMES, OPENAI_LOGOUT_ENDPOINTS
@@ -421,7 +473,7 @@ async def _request(session, method: str, url: str, *, retries: int = MAX_TRANSIE
     for attempt in range(retries + 1):
         try:
             r = await session.request(method, url, **kw)
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        except _NETWORK_ERRORS as e:
             err = type(e).__name__
             name = type(e).__name__.lower()
             if OPENAI_PROXY and ("proxy" in name or "connector" in name or "timeout" in name):
@@ -482,31 +534,89 @@ def _headers(session_token: str, access_token: str = "") -> dict:
     return h
 
 
+def _is_edge_block_response(status: int, headers, raw: bytes) -> bool:
+    """Отличает 403 от edge/Cloudflare HTML-блокировки от реального отказа сессии."""
+    if status != 403:
+        return False
+    ctype = (headers.get("Content-Type", "") if headers else "").lower()
+    server = (headers.get("Server", "") if headers else "").lower()
+    if "html" in ctype:
+        return True
+    if raw:
+        head = raw[:512].lstrip().lower()
+        if head.startswith((b"<!doctype", b"<html")):
+            return True
+        _, markers = _html_diagnosis(raw, headers, status)
+        if "edge/cloudflare" in markers:
+            return True
+    if ("cloudflare" in server or "ddos-guard" in server) and "json" not in ctype:
+        return True
+    return False
+
+
 async def _session_alive(session, session_token: str) -> tuple[bool | None, str]:
     """
-    True — сессия активна (выдан accessToken), False — завершена (401/403),
-    None — состояние неизвестно (сеть/формат/прочие коды).
+    True — сессия активна (выдан accessToken; сохраняется в _LAST_ACCESS_TOKEN),
+    False — сессия недействительна/завершена (401, JSON 403, либо 200 JSON без accessToken),
+    None — состояние неизвестно (edge/Cloudflare 403, сеть, не-JSON, 5xx).
     """
+    _LAST_ACCESS_TOKEN.set("")
     try:
         async with session.get(f"{CHATGPT_BASE}/api/auth/session",
                                headers=_headers(session_token), timeout=_timeout()) as r:
-            if r.status in (401, 403):
-                return False, f"HTTP {r.status}: accessToken не выдаётся"
+            if r.status == 401:
+                return False, "HTTP 401: accessToken не выдаётся"
+            if r.status == 403:
+                raw = await _read_body_bounded(r)
+                if _is_edge_block_response(r.status, r.headers, raw):
+                    return None, "HTTP 403 [access]: edge-блокировка, состояние сессии неизвестно"
+                return False, "HTTP 403: accessToken не выдаётся"
             if r.status != 200:
                 return None, f"HTTP {r.status} [{_category_for(r.status, None, [])}]"
             if r.content_type != "application/json":
                 return None, "HTTP 200 [format]: ожидался JSON"
             data = await r.json()
-            token = data.get("accessToken") if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None, "HTTP 200 [format]: ожидался JSON-объект"
+            token = data.get("accessToken")
             if isinstance(token, str) and token.strip():
+                _LAST_ACCESS_TOKEN.set(token.strip())
                 return True, "accessToken issued"
+            err_val = data.get("error")
+            if isinstance(err_val, str) and err_val.strip():
+                low_err = err_val.lower()
+                if any(k in low_err for k in ("refresh", "session", "unauth", "expired", "token", "invalid")):
+                    return False, f"HTTP 200: сессия недействительна ({_redact(err_val[:60])})"
+                return None, f"HTTP 200 [format]: ошибка ответа ({_redact(err_val[:60])})"
+            if data == {} or "user" in data or "expires" in data or "accessToken" in data:
+                return False, "HTTP 200: сессия неактивна (accessToken не выдаётся)"
             return None, "HTTP 200 [format]: активность сессии не подтверждена"
     except ValueError:
         return None, "HTTP 200 [format]: некорректный JSON"
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+    except _NETWORK_ERRORS as e:
         return None, f"[network] {type(e).__name__}"
     except Exception as e:
         return None, f"{type(e).__name__}"
+
+
+async def verify_session_token(session_token: str) -> tuple[bool | None, str]:
+    """Проверяет работоспособность session-token в отдельной HTTP-сессии."""
+    token = (session_token or "").strip()
+    if not token:
+        return False, "session-token пуст"
+    try:
+        connector = _make_connector()
+    except ProxyConfigError as e:
+        return None, f"конфиг прокси: {e}"
+    timeout = aiohttp.ClientTimeout(total=max(5, int(OPENAI_TIMEOUT or 25)))
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                                         headers={"User-Agent": UA}) as s:
+            return await _session_alive(s, token)
+    except ProxyConfigError as e:
+        return None, f"конфиг прокси: {e}"
+    except _NETWORK_ERRORS as e:
+        return None, f"[network] {type(e).__name__}"
 
 
 INTERACTIVE_LOGIN_REQUIRED = (
@@ -538,28 +648,49 @@ def session_logout_notice(session_token: str = "") -> str:
 
 async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
     """
-    «Выйти со всех устройств» сохранённым session-token: пробуем известные
-    logout-эндпоинты (OPENAI_LOGOUT_ENDPOINTS), затем УСПЕХ подтверждается только
-    проверкой /api/auth/session — если accessToken больше не выдаётся, сессия
-    действительно закрыта. HTTP 200 сам по себе успехом не считается.
-    Возвращает (True, детали) только при подтверждении; иначе (False, честная ошибка).
+    «Выйти со всех устройств» сохранённым session-token:
+      1) сначала проверяем действительность сессии через /api/auth/session (pre-check);
+         если сессия уже мертва (покупатель выкинул бота) или состояние не подтверждено,
+         logout не считается успешным;
+      2) если сессия жива, отправляем POST на OPENAI_LOGOUT_ENDPOINTS с Cookie и Bearer
+         accessToken, затем пост-проверкой /api/auth/session подтверждаем, что сессия закрыта.
+    Возвращает (True, детали) только при подтверждённом переходе жива → закрыта.
     """
+    _LAST_REVOKE_STATE.set("")
+    _LAST_ACCESS_TOKEN.set("")
     token = (session_token or "").strip()
     if not token:
+        _LAST_REVOKE_STATE.set("missing")
         return False, session_logout_notice("")
     connector = None
     try:
         connector = _make_connector()
     except ProxyConfigError as e:
+        _LAST_REVOKE_STATE.set("proxy_error")
         return False, f"конфиг прокси: {e}"
     timeout = aiohttp.ClientTimeout(total=max(5, int(OPENAI_TIMEOUT or 25)))
     tried = []
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout,
                                          headers={"User-Agent": UA}) as s:
+            pre_alive, pre_why = await _session_alive(s, token)
+            if pre_alive is False:
+                _LAST_REVOKE_STATE.set("session_dead")
+                return False, (
+                    f"session-token недействителен до отзыва ({pre_why}) — "
+                    "возможно, покупатель завершил все сессии, включая сессию бота. "
+                    + LOGOUT_GUIDE
+                )
+            if pre_alive is None:
+                _LAST_REVOKE_STATE.set("precheck_unknown")
+                return False, (
+                    f"не удалось подтвердить активность session-token перед отзывом ({pre_why}). "
+                    + LOGOUT_GUIDE
+                )
+            access_token = _LAST_ACCESS_TOKEN.get("")
             for url in LOGOUT_ENDPOINTS:
                 r, cat, err = await _request(
-                    s, "POST", url, headers=_headers(token),
+                    s, "POST", url, headers=_headers(token, access_token=access_token),
                     allow_redirects=False)
                 if r is None:
                     tried.append(f"{url} → сеть: {err}")
@@ -571,6 +702,7 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
                 if status < 400:
                     alive, why = await _session_alive(s, token)
                     if alive is False:
+                        _LAST_REVOKE_STATE.set("revoked")
                         return True, (f"POST {url} → HTTP {status}; проверка: "
                                       f"accessToken не выдаётся ({why})")
                     if alive is None:
@@ -581,19 +713,16 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
                 else:
                     reason, cat2, _m = _error_detail(status, r.headers, raw)
                     tried.append(f"{url} → HTTP {status} [{cat2}] — {reason}, {_meta_str(meta)}")
-            # ни один прямой logout не подтвердился: возможно, токен уже мёртв
-            # (покупатель завершил ВСЕ сессии) — это НЕ подтверждает наш отзыв.
             alive, why = await _session_alive(s, token)
-            if alive is False:
-                return False, ("session-token недействителен (accessToken не выдаётся) — "
-                               "отзыв подтвердить нельзя: возможно, покупатель завершил все "
-                               "сессии, включая сессию владельца. " + LOGOUT_GUIDE)
+            _LAST_REVOKE_STATE.set("failed")
             detail = "; ".join(tried)[:600]
             return False, (f"ни один logout-эндпоинт не дал подтверждаемого результата: "
                            f"{detail}. Состояние сессии: {why}. " + LOGOUT_GUIDE)
     except ProxyConfigError as e:
+        _LAST_REVOKE_STATE.set("proxy_error")
         return False, f"конфиг прокси: {e}"
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+    except _NETWORK_ERRORS as e:
+        _LAST_REVOKE_STATE.set("network_error")
         return False, f"сеть при отзыве: {type(e).__name__} ({_network_label()})"
 
 
@@ -691,6 +820,15 @@ async def _safe_json(r):
         return {}
 
 
+def _parse_json_bytes(raw: bytes):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+
+
 def _err_text(data) -> str:
     if isinstance(data, dict):
         err = data.get("error") or data.get("message") or data.get("code") or ""
@@ -732,19 +870,35 @@ def _next_url(base_url: str, loc: str) -> str:
         return loc if loc.startswith("http") else ""
 
 
-def _session_token_from_jar(session) -> str:
-    """Собирает session-token из cookie-jar, включая разрезанный NextAuth (.0/.1)."""
-    jar = session.cookie_jar.filter_cookies(yarl.URL(CHATGPT_BASE))
-    if SESSION_COOKIE in jar:
-        return jar[SESSION_COOKIE].value
+def _session_token_from_cookies_map(cookies: dict[str, str]) -> str:
+    """Собирает session-token из словаря cookie, включая разрезанный NextAuth (.0/.1)."""
+    if SESSION_COOKIE in cookies and cookies[SESSION_COOKIE]:
+        return cookies[SESSION_COOKIE]
     parts = []
     idx = 0
-    while f"{SESSION_COOKIE}.{idx}" in jar:
-        parts.append((idx, jar[f"{SESSION_COOKIE}.{idx}"].value))
+    while f"{SESSION_COOKIE}.{idx}" in cookies and cookies[f"{SESSION_COOKIE}.{idx}"]:
+        parts.append((idx, cookies[f"{SESSION_COOKIE}.{idx}"]))
         idx += 1
     if parts:
         return "; ".join(f"{SESSION_COOKIE}.{i}={v}" for i, v in parts)
     return ""
+
+
+def _session_token_from_jar(session) -> str:
+    """Собирает session-token из cookie-jar, включая разрезанный NextAuth (.0/.1)."""
+    jar = session.cookie_jar.filter_cookies(yarl.URL(CHATGPT_BASE))
+    return _session_token_from_cookies_map({k: v.value for k, v in jar.items()})
+
+
+def _session_token_from_responses(resp) -> str:
+    """Резервно извлекает session-token из Set-Cookie ответа и его редиректов."""
+    found: dict[str, str] = {}
+    for hop in (*(getattr(resp, "history", ()) or ()), resp):
+        for name, morsel in (getattr(hop, "cookies", None) or {}).items():
+            if name == SESSION_COOKIE or name.startswith(SESSION_COOKIE + "."):
+                if morsel.value:
+                    found[name] = morsel.value
+    return _session_token_from_cookies_map(found)
 
 
 async def _follow_chain(session, url: str, max_hops: int = 8) -> str:
@@ -875,8 +1029,23 @@ def _code_from_challenge(data) -> str:
     return ""
 
 
+async def _next_totp_code(totp_secret: str, avoid_code: str = "") -> tuple[str, int]:
+    """Генерирует свежий 2FA-код; при совпадении с avoid_code ждёт следующее 30-секундное окно."""
+    secret = totp.normalize_secret(totp_secret)
+    if not secret:
+        return "", 0
+    code, left = totp.fresh_code(secret)
+    if code and avoid_code and code == avoid_code:
+        wait_s = max(0.5, min(float(left if left else totp.seconds_left()) + 0.5,
+                              float(totp.TOTP_PERIOD) + 1.0))
+        log.info("TOTP: жду %.1f с до нового окна кода перед повторным входом", wait_s)
+        await _totp_sleep(wait_s)
+        code, left = totp.fresh_code(secret)
+    return code, left
+
+
 async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
-                       get_email_code) -> tuple[str, str]:
+                       get_email_code, *, avoid_totp_code: str = "") -> tuple[str, str]:
     """
     Полная цепочка NextAuth → OAuth: csrf → signin/openai → authorize →
     email_password → (TOTP | код из письма) → callback → session-token из cookie-jar.
@@ -908,19 +1077,31 @@ async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
         url = _next_url(str(r.url), loc) if r.status in (301, 302, 303, 307, 308) else ""
     if r.status >= 400:
         return "", _oauth_failure("signin/openai", r.status, r.headers, raw, meta)
+    email_pw_url = ""
     if not url:
         authorize_url = ""
-        m = re.search(r'(https://auth\.openai\.com/[^\s"\'<>]*authorize[^\s"\'<>]*)',
-                      raw.decode("utf-8", "replace"))
-        if m:
-            authorize_url = m.group(1)
-        ticket, cb, detail = await _oauth_entry(s, authorize_url)
-        if not cb and not ticket:
-            return "", f"signin/openai: authorize-редирект не получен — {detail}"
+        body_signin = raw.decode("utf-8", "replace")
+        try:
+            signin_json = json.loads(body_signin) if body_signin.strip().startswith("{") else None
+        except ValueError:
+            signin_json = None
+        if isinstance(signin_json, dict) and isinstance(signin_json.get("url"), str) and signin_json["url"].strip():
+            url = _next_url(str(r.url), signin_json["url"].strip())
+        else:
+            m = re.search(r'(https://auth\.openai\.com/[^\s"\'<>]*authorize[^\s"\'<>]*)',
+                          body_signin)
+            if m:
+                authorize_url = m.group(1)
+            ticket, cb, detail = await _oauth_entry(s, authorize_url)
+            if cb:
+                return await _finish_with_callback(s, cb)
+            if ticket:
+                email_pw_url = f"{AUTH_BASE}/api/accounts/email_password?ticket={ticket}"
+            else:
+                return "", f"signin/openai: authorize-редирект не получен — {detail}"
 
     # 3–6. Идём по цепочке до email_password; ticket/callback ищем в теле и Location
     step_name = "authorize"
-    email_pw_url = ""
     visited = set()
     while url and url not in visited:
         visited.add(url)
@@ -978,7 +1159,7 @@ async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
         headers = dict(r.headers)
         raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
         meta = _safe_meta(r, len(raw))
-        data = await _safe_json(r) if r.content_type and "json" in r.content_type else None
+        data = _parse_json_bytes(raw) if (r.content_type and "json" in r.content_type) else None
         loc = r.headers.get("Location", "")
     if status >= 400:
         reason, cat2, markers = _error_detail(status, headers, raw)
@@ -1011,8 +1192,10 @@ async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
     via = ""
     if totp_secret:
         try:
-            code, _left = totp.fresh_code(totp.normalize_secret(totp_secret))
-            via = "TOTP"
+            code, _left = await _next_totp_code(totp_secret, avoid_code=avoid_totp_code)
+            if code:
+                via = "TOTP"
+                _LAST_TOTP_USED.set(code)
         except Exception:
             code = ""
     if not code and callable(get_email_code):
@@ -1042,7 +1225,8 @@ async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
         headers = dict(r.headers)
         raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
         meta = _safe_meta(r, len(raw))
-        data = await _safe_json(r) if r.content_type and "json" in r.content_type else {}
+        parsed_mfa = _parse_json_bytes(raw) if (r.content_type and "json" in r.content_type) else None
+        data = parsed_mfa if isinstance(parsed_mfa, dict) else {}
         loc = r.headers.get("Location", "")
     if status >= 400:
         reason, cat2, markers = _error_detail(status, headers, raw)
@@ -1103,21 +1287,23 @@ async def _finish_with_callback(s, callback_url: str) -> tuple[str, str]:
         return "", f"callback: {err} [{cat}] ({_network_label()})"
     async with r:
         meta = _safe_meta(r)
-        token = _session_token_from_jar(s)
+        token = _session_token_from_jar(s) or _session_token_from_responses(r)
     if token:
         return token, f"callback → HTTP {r.status}; session-token получен"
     return "", f"callback: HTTP {r.status} [{CAT_FORMAT}] — session-token в cookie не установлен, {_meta_str(meta)}"
 
 
 async def login_get_session_token(email_addr: str, password: str, totp_secret: str = "",
-                                  get_email_code=None, force: bool = False) -> tuple[str, str]:
+                                  get_email_code=None, force: bool = False,
+                                  avoid_totp_code: str = "") -> tuple[str, str]:
     """
-    Полный автоматический вход (CSRF → authorize → credentials → 2FA → callback)
+    Полный автоматический вход по HTTP (CSRF → authorize → credentials → 2FA → callback)
     ради свежего session-token. Нужен, чтобы отозвать ВСЕ сессии, когда сохранённый
-    токен мёртв или не задан (покупатель «выкинул» сессию владельца).
+    токен мёртв или не задан, а также чтобы вернуть сессию боту после её удаления покупателем.
     Возвращает (token, detail); '' + честная ошибка при отказе любого шага.
     """
-    if edge_cooldown_active():
+    _LAST_TOTP_USED.set("")
+    if not force and edge_cooldown_active():
         return "", _cooldown_text()
     connector = None
     try:
@@ -1128,11 +1314,14 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout,
                                          headers={"User-Agent": UA},
-                                         cookies=None) as s:
-            return await _login_chain(s, email_addr, password, totp_secret, get_email_code)
+                                         cookie_jar=aiohttp.CookieJar(unsafe=True)) as s:
+            return await _login_chain(
+                s, email_addr, password, totp_secret, get_email_code,
+                avoid_totp_code=avoid_totp_code,
+            )
     except ProxyConfigError as e:
         return "", f"конфиг прокси: {e}"
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+    except _NETWORK_ERRORS as e:
         return "", f"сеть: {type(e).__name__} ({_network_label()})"
 
 
@@ -1145,13 +1334,36 @@ async def login_and_revoke_all(email_addr: str, password: str, totp_secret: str 
     """
     token, detail = await login_get_session_token(email_addr, password, totp_secret,
                                                   get_email_code=get_email_code, force=force)
+    used_totp = _LAST_TOTP_USED.get("")
     if not token:
         return False, f"вход не выполнен: {detail}"
     ok, rev_detail = await revoke_all_sessions(token)
+    _LAST_TOTP_USED.set(used_totp)
     if ok:
         return True, f"вход выполнен ({detail}); отзыв всех сессий подтверждён: {rev_detail}"
     return False, (f"вход выполнен, но отзыв НЕ подтверждён: {rev_detail}. "
                    + LOGOUT_GUIDE)
+
+
+async def restore_bot_session(email_addr: str, password: str, totp_secret: str = "",
+                              get_email_code=None, force: bool = False,
+                              avoid_totp_code: str = "") -> tuple[str, str]:
+    """
+    Повторный HTTP-вход по логину/паролю (+2FA) после подтверждённого logout_all,
+    чтобы вернуть в базу бота живую сессию, удалённую покупателем.
+    Перед возвратом проверяет, что новая сессия действительно активна.
+    """
+    token, detail = await login_get_session_token(
+        email_addr, password, totp_secret,
+        get_email_code=get_email_code, force=force,
+        avoid_totp_code=avoid_totp_code,
+    )
+    if not token:
+        return "", f"повторный вход не выполнен: {detail}"
+    alive, why = await verify_session_token(token)
+    if alive is True:
+        return token, f"сессия восстановлена и подтверждена ({detail})"
+    return "", f"токен получен, но проверка активности не прошла ({why})"
 
 
 # ---------------- Тексты сообщений (FunPay — обычный текст) ----------------
