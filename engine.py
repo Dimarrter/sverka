@@ -699,7 +699,7 @@ class RentalEngine:
         ok, detail = asyncio.run(oa.login_and_revoke_all(
             account["email"], account["password"],
             (account.get("totp_secret") or "").strip(),
-            self._mk_email_code_cb(account)))
+            self._mk_email_code_cb(account), force=True))
         if ok:
             db.update_account(email_addr, session_token="")
             db.set_quarantine(email_addr, False)

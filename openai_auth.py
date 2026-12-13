@@ -26,7 +26,10 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import time
+from datetime import datetime, timezone
 
 import aiohttp
 import yarl
@@ -40,6 +43,196 @@ AUTH_BASE = "https://auth.openai.com"
 CHATGPT_BASE = "https://chatgpt.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
+
+
+# ---------------- Диагностика HTTP-ответов ----------------
+# Категории отказов: определяют политику повторов и текст администратору.
+# HTTP 403 НИКОГДА не считается успехом операции и не повторяется бесконечно.
+CAT_OK = "ok"                # ответ пригоден (CSRF-токен получен)
+CAT_ACCESS = "access"        # 401/403: ограничение доступа (edge-защита хоста или сервис)
+CAT_RATE = "rate_limit"      # 429: лимит запросов
+CAT_SERVER = "server"        # 5xx: ошибка сервиса
+CAT_NETWORK = "network"      # таймаут, DNS, обрыв соединения
+CAT_FORMAT = "format"        # ответ получен, но непригоден (нет CSRF/JSON, поток изменён)
+CAT_UNKNOWN = "unknown"      # прочие коды (4xx без распознанной причины)
+
+RETRYABLE_CATEGORIES = (CAT_NETWORK, CAT_SERVER, CAT_RATE)
+MAX_TRANSIENT_RETRIES = int(os.getenv("OPENAI_MAX_TRANSIENT_RETRIES", "2"))
+EDGE_COOLDOWN_SECONDS = int(os.getenv("OPENAI_EDGE_COOLDOWN_SECONDS", "900"))
+BODY_DIAG_LIMIT = 16384  #bounded diagnostic read, байт
+
+# Маркеры HTML-страниц отказов: позволяют установить причину 403 безguesswork.
+_HTML_MARKERS = (
+    ("edge/cloudflare", ("just a moment", "cf-browser-verification", "cf_chl", "cloudflare",
+                         "attention required", "error code: 10", "enable javascript and cookies")),
+    ("region", ("unsupported_country_region_territory", "country or region",
+                "region is not supported", "vpn or proxy")),
+    ("nextauth", ("csrftoken", "nextauth")),
+    ("auth.openai", ("auth.openai.com", "auth0")),
+)
+
+_ID_RE = re.compile(r"[a-zA-Z0-9_-]{8,96}")
+_CF_RAY_RE = re.compile(r"[a-f0-9]{16}-[a-z]{3}")
+# Секреты в диагностических строках маскируются: длинные значения ключевых полей
+# (ticket/code/token/cookie/password/...) и JWT-подобные последовательности.
+_SECRET_RE = re.compile(
+    r"(?i)\b(ticket|code|token|csrf[a-z]*|session[a-z_-]*|cookie|password|passwd|secret|"
+    r"authorization|set-cookie|access[-_]?token)(\s*[:=]\s*)([^\s&,;\"']{12,})")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
+
+# Кулдаун после отказа edge-защиты хоста: повторные попытки входа не долбят сервис.
+_EDGE_BLOCK = {"until": 0.0, "reason": ""}
+
+
+def _utc_stamp(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(ts, timezone.utc) if ts else datetime.now(timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _redact(text: str) -> str:
+    """Маскирует потенциальные секреты в диагностических строках (логи/детали)."""
+    text = _JWT_RE.sub("<redacted>", text or "")
+    return _SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+
+
+def _safe_meta(r, body_len: int | None = None) -> dict:
+    """Безопасные корреляционные метаданные: без cookie, токенов и заголовков авторизации."""
+    req_id = r.headers.get("x-request-id", "")
+    cf_ray = r.headers.get("cf-ray", "")
+    return {
+        "status": r.status,
+        "type": r.content_type,
+        "bytes": body_len if body_len is not None else r.headers.get("Content-Length", "?"),
+        "req_id": req_id if _ID_RE.fullmatch(req_id) else "нет",
+        "cf_ray": cf_ray if _CF_RAY_RE.fullmatch(cf_ray) else "нет",
+        "server": (r.headers.get("Server", "") or "-")[:40],
+        "redirects": len(r.history),
+    }
+
+
+def _meta_str(meta: dict) -> str:
+    return ", ".join(f"{k}={v}" for k, v in meta.items())
+
+
+async def _read_body_bounded(r) -> bytes:
+    """Ограниченное чтение тела (диагностика): не более BODY_DIAG_LIMIT и 5 секунд."""
+    try:
+        return await asyncio.wait_for(r.content.read(BODY_DIAG_LIMIT), timeout=5)
+    except Exception:
+        return b""
+
+
+def _html_diagnosis(body: bytes) -> tuple[str, list[str]]:
+    """Устанавливает причину отказа по маркерам HTML-страницы (например, при 403)."""
+    text = (body or b"").decode("utf-8", "replace").lower()
+    found = [name for name, marks in _HTML_MARKERS if any(m in text for m in marks)]
+    if not text.strip():
+        return "пустое тело ответа", found
+    if "edge/cloudflare" in found:
+        m = re.search(r"error code:\s*(\d{3,4})", text)
+        return ("запрос отклонён edge-защитой хоста (Cloudflare) до приложения"
+                + (f", код {m.group(1)}" if m else "")), found
+    if "region" in found:
+        return "ограничение региона/VPN на стороне сервиса", found
+    if "nextauth" in found or "auth.openai" in found:
+        return "страница приложения авторизации без машинной причины отказа", found
+    return "получена HTML-страница, распознанных маркеров причины нет", found
+
+
+def _category_for(status: int, data, markers: list[str]) -> str:
+    if status in (401, 403):
+        return CAT_ACCESS
+    if status == 429:
+        return CAT_RATE
+    if status >= 500:
+        return CAT_SERVER
+    if status == 200:
+        if isinstance(data, dict) and isinstance(data.get("csrfToken"), str) \
+                and data["csrfToken"].strip():
+            return CAT_OK
+        return CAT_FORMAT
+    return CAT_UNKNOWN
+
+
+def _hint_for(cat: str) -> str:
+    if cat == CAT_ACCESS:
+        return ("Доступ запрещён ДО проверки пароля и 2FA: запрос отклонён защитой хоста или "
+                "сервисом. Проверьте вход из браузера администратора; автоматические повторы "
+                "приостановлены. При повторении передайте время и ID в поддержку.")
+    if cat == CAT_RATE:
+        return "Лимит запросов: попытки приостановлены до сброса лимита."
+    if cat == CAT_SERVER:
+        return "Ошибка сервиса: выполнено ограниченное число повторов с паузой, далее честный отказ."
+    if cat == CAT_NETWORK:
+        return "Сетевая ошибка: выполнено ограниченное число повторов с паузой, далее честный отказ."
+    if cat == CAT_FORMAT:
+        return ("Ответ получен, но CSRF-токен не извлечён: формат потока изменён или ответ "
+                "не принадлежит сервису. Повторы бессмысленны.")
+    return "Проверьте доступность сервиса и передайте время и ID в поддержку."
+
+
+def _edge_block_set(reason: str) -> None:
+    _EDGE_BLOCK["until"] = time.time() + EDGE_COOLDOWN_SECONDS
+    _EDGE_BLOCK["reason"] = _redact(reason)[:200]
+    log.warning("openai edge block: автоповторы входа приостановлены на %d с (%s)",
+                EDGE_COOLDOWN_SECONDS, _EDGE_BLOCK["reason"])
+
+
+def edge_cooldown_active() -> bool:
+    return time.time() < _EDGE_BLOCK["until"]
+
+
+def reset_edge_cooldown() -> None:
+    _EDGE_BLOCK.update(until=0.0, reason="")
+
+
+def _cooldown_text() -> str:
+    return (f"вход приостановлен: edge-защита хоста ранее отклонила запрос "
+            f"({_EDGE_BLOCK['reason']}); автоповторы отключены до {_utc_stamp(_EDGE_BLOCK['until'])}. "
+            f"Обновите session-token (/token) или закройте сессии вручную; "
+            f"принудительная одиночная попытка — /revoke <email>.")
+
+
+async def _request(session, method: str, url: str, *, retries: int = MAX_TRANSIENT_RETRIES,
+                   **kw) -> tuple:
+    """
+    Один HTTP-шаг с ОГРАНИЧЕННЫМИ повторами только для переходящих категорий
+    (сеть/5xx/429, с учётом Retry-After). 401/403 и ошибки формата НЕ повторяются —
+    бесконечные повторные запросы исключены. Возвращает (response|None, категория, ошибка).
+    Ответ возвращается открытым: тело читает вызывающий.
+    """
+    err = ""
+    for attempt in range(retries + 1):
+        try:
+            r = await session.request(method, url, **kw)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            err = f"{type(e).__name__}: {e}"
+            cat = CAT_NETWORK
+            r = None
+        else:
+            if r.status < 400:
+                return r, CAT_OK, ""
+            cat = _category_for(r.status, None, [])
+        if cat in RETRYABLE_CATEGORIES and attempt < retries:
+            pause = 30.0
+            if r is not None and cat == CAT_RATE:
+                try:
+                    pause = min(30.0, max(1.0, float(r.headers.get("Retry-After", "5"))))
+                except ValueError:
+                    pause = 5.0
+                r.release()
+            elif r is not None:
+                r.release()
+            pause = min(pause, 2.0 * (2 ** attempt))
+            log.warning("openai http: повтор %d/%d через %.0f с (%s %s -> %s)",
+                        attempt + 1, retries, pause, method, yarl.URL(url).path, cat)
+            await asyncio.sleep(pause)
+            continue
+        if r is not None:
+            return r, cat, ""
+        return None, cat, _redact(err)
+    return None, CAT_NETWORK, _redact(err)
+
 
 
 def _cookie_header(session_token: str) -> str:
@@ -121,25 +314,35 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
                             if alive_after is False:
                                 return True, "; ".join(details) + f"; проверка: {why}"
                             if alive_after is None:
-                                # эндпоинт ответил успехом, но проверить не смогли — считаем условным успехом
-                                return True, "; ".join(details) + f"; проверка неопределённа ({why})"
+                                # Эндпоинт ответил успехом, но проверка убита edge-блокировкой:
+                                # успех НЕ подтверждён (HTTP 403 не считается завершением операции).
+                                return False, "; ".join(details) + \
+                                    f"; проверка неопределённа ({why}) — отзыв НЕ подтверждён"
                 except Exception as e:
                     details.append(f"{url} -> {type(e).__name__}")
-            # запасной путь: NextAuth-логаут текущей сессии (не все устройства)
+            # запасной путь: NextAuth-логаут текущей сессии (не все устройства).
+            # NextAuth принимает csrfToken в form-urlencoded теле — JSON-тело
+            # приводило к гарантированному CSRF-отказу этого шага.
             try:
                 async with s.get(f"{CHATGPT_BASE}/api/auth/csrf", headers=_headers(session_token),
                                  timeout=aiohttp.ClientTimeout(total=20)) as r:
-                    csrf = (await r.json(content_type=None)).get("csrfToken", "")
+                    csrf, csrf_err = await _csrf_result(r)
+                if csrf_err:
+                    details.append("next-auth csrf -> " + csrf_err.split(". ")[0])
                 if csrf:
                     async with s.post(f"{CHATGPT_BASE}/api/auth/logout",
                                       headers=_headers(session_token),
-                                      json={"csrfToken": csrf}, timeout=aiohttp.ClientTimeout(total=20)) as r:
+                                      data={"csrfToken": csrf, "callbackUrl": f"{CHATGPT_BASE}/"},
+                                      timeout=aiohttp.ClientTimeout(total=20)) as r:
                         details.append(f"next-auth logout -> {r.status}")
             except Exception as e:
                 details.append(f"next-auth logout -> {type(e).__name__}")
             alive_after, why = await _session_alive(s, session_token)
             if alive_after is False:
                 return True, "; ".join(details) + f"; проверка: {why}"
+            if alive_after is None:
+                return False, "; ".join(details) + \
+                    f"; проверка неопределённа ({why}) — отзыв НЕ подтверждён"
             return False, "; ".join(details) + f"; сессия жива ({why})"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
@@ -166,39 +369,43 @@ from config import LOGIN_EMAIL_CODE_TRIES, LOGIN_EMAIL_CODE_WAIT_SECONDS
 AUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"  # публичный client_id веб-входа ChatGPT
 SESSION_COOKIE = "__Secure-next-auth.session-token"
 _TICKET_RE = re.compile(r"[?&]ticket=([^&\s\"'<>]+)")
-_CALLBACK_RE = re.compile(r"https://chatgpt\.com/api/auth/callback/[^\s\"'<>]*code=[^\s\"'<>]+")
+_CB_CACHE: dict[str, re.Pattern] = {}
+
+
+def _callback_re() -> re.Pattern:
+    """Regex callback-URL с code=; собирается от текущего CHATGPT_BASE (тестируемо)."""
+    pat = re.escape(CHATGPT_BASE) + r"/api/auth/callback/[^\s\"'<>]*code=[^\s\"'<>]+"
+    rx = _CB_CACHE.get(pat)
+    if rx is None:
+        rx = _CB_CACHE[pat] = re.compile(pat)
+    return rx
 
 
 async def _csrf_result(r):
-    """Only expose known error categories and safe correlation metadata."""
-    from datetime import datetime, timezone
-
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    """
+    Разбор ответа /api/auth/csrf с установкой причины отказа по телу ответа
+    (включая HTML при 403) и категорией ошибки в тексте: «csrf: HTTP 403 [access] — …».
+    Возвращает (csrf_token, ошибка); категория нужна вызывающему для выбора
+    резервного входа и политики повторов. В логи/тексты не попадают cookie,
+    токены, пароли и коды 2FA (только безопасные метаданные и маркеры страницы).
+    """
     mime = r.content_type
-    if mime not in ("application/json", "application/problem+json", "text/html", "text/plain"):
-        mime = "другой или неизвестный"
+    meta = _safe_meta(r)
     data = None
     reason = "сервер не указал распознанную причину"
-    if r.status == 200 or mime in ("application/json", "application/problem+json"):
-        try:
-            if r.status == 200:
-                data = await r.json(content_type=None)
-            else:
-                # Bound diagnostic reads even for compressed or chunked responses.
-                raw = await asyncio.wait_for(r.content.readexactly(8193), timeout=2)
-                reason = "ответ больше 8 КиБ, разбор пропущен"
-        except asyncio.IncompleteReadError as exc:
-            if r.status != 200:
-                try:
-                    data = json.loads(exc.partial)
-                except (ValueError, RecursionError):
-                    reason = "ошибка разбора JSON"
-            else:
-                reason = "неполный ответ"
-        except (ValueError, RecursionError):
-            reason = "ошибка разбора JSON"
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            reason = "не удалось прочитать ответ вовремя или полностью"
+    markers: list[str] = []
+    body = await _read_body_bounded(r)
+    meta["bytes"] = len(body)
+    if body:
+        if mime in ("application/json", "application/problem+json") or r.status == 200:
+            try:
+                data = json.loads(body.decode("utf-8", "replace"))
+            except (ValueError, RecursionError):
+                reason = "ошибка разбора JSON"
+        if data is None and (mime == "text/html" or body.lstrip()[:1] == b"<"):
+            reason, markers = _html_diagnosis(body)
+        elif data is None and mime not in ("application/json", "application/problem+json"):
+            reason = _redact(body.decode("utf-8", "replace")[:200]) or reason
 
     if isinstance(data, dict):
         token = data.get("csrfToken")
@@ -209,26 +416,22 @@ async def _csrf_result(r):
         known = ("access_denied", "permission_denied", "forbidden", "rate_limit_exceeded",
                  "unsupported_country_region_territory", "service_unavailable")
         if code in known:
-            reason = f"код сервера {code}"
+            reason = f"код сервиса {code}"
         elif r.status == 200:
             reason = "поле csrfToken отсутствует, пустое или имеет неверный тип"
     elif data is not None:
         reason = "неожиданная структура JSON"
-    elif mime == "text/html" and r.status != 200:
-        reason = "получена HTML-страница, причина не установлена"
 
-    hint = "Проверьте доступность сервиса и передайте время и ID в поддержку."
-    if r.status == 403:
-        hint = "Доступ запрещён до проверки пароля и 2FA. Проверьте доступ в официальном интерфейсе. При повторении передайте время и ID в поддержку."
-    elif r.status == 200:
-        hint = "Проверьте формат ответа. HTTP 200 не подтвердил получение CSRF."
-    elif r.status == 429:
-        hint = "Лимит запросов. Приостановите повторные попытки."
-    request_id = r.headers.get("x-request-id", "")
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{8,96}", request_id):
-        request_id = "нет"
-    return "", (f"csrf: HTTP {r.status} — {reason}. {stamp}, ID запроса={request_id}, "
-                f"тип={mime}, перенаправлений={len(r.history)}. {hint}")
+    cat = _category_for(r.status, data, markers)
+    if cat == CAT_ACCESS and (mime == "text/html" or "edge/cloudflare" in markers
+                              or "region" in markers):
+        # отказ edge-защиты/региона: повторные попытки входа бессмысленны и вредны
+        _edge_block_set(f"HTTP {r.status}: {reason}")
+    msg = (f"csrf: HTTP {r.status} [{cat}] — {reason}. {_utc_stamp()}, {_meta_str(meta)}"
+           + (f", маркеры={','.join(markers)}" if markers else "")
+           + f". {_hint_for(cat)}")
+    log.warning("openai diag: %s", _redact(msg))
+    return "", msg
 
 
 async def _safe_json(r):
@@ -259,7 +462,7 @@ def _extract_urls(data) -> list[str]:
         for v in data:
             urls.extend(_extract_urls(v))
     elif isinstance(data, str):
-        urls.extend(_CALLBACK_RE.findall(data))
+        urls.extend(_callback_re().findall(data))
     return urls
 
 
@@ -296,60 +499,136 @@ async def _follow_chain(session, url: str, max_hops: int = 8) -> str:
     return url
 
 
+async def _nextauth_entry(s) -> tuple[str, str, list[str], str]:
+    """
+    Основной вход NextAuth: CSRF → signin/openai → цепочка редиректов до ticket/callback.
+    Возвращает (ticket, callback, details, ошибка с категорией).
+    """
+    details: list[str] = []
+    r, _cat, err = await _request(s, "GET", f"{CHATGPT_BASE}/api/auth/csrf",
+                                  headers={"Accept": "application/json"})
+    if r is None:
+        return "", "", details, f"csrf: {err} [{CAT_NETWORK}]"
+    async with r:
+        csrf, error = await _csrf_result(r)
+    if error:
+        return "", "", details, error
+    r, _cat, err = await _request(s, "POST", f"{CHATGPT_BASE}/api/auth/signin/openai",
+                                  data={"csrfToken": csrf, "callbackUrl": f"{CHATGPT_BASE}/"},
+                                  allow_redirects=False)
+    if r is None:
+        return "", "", details, f"signin/openai: {err} [{CAT_NETWORK}]"
+    async with r:
+        if r.status not in (301, 302, 303, 307, 308):
+            return "", "", details, \
+                f"signin/openai: HTTP {r.status} [{_category_for(r.status, None, [])}]"
+        url = str(r.headers.get("Location", ""))
+    details.append("signin/openai → oauth")
+    ticket, callback = "", ""
+    for _ in range(8):
+        if not url:
+            break
+        cb = _callback_re().search(url)
+        if cb:
+            callback = cb.group(0)
+            break
+        m = _TICKET_RE.search(url)
+        if m and not ticket:
+            ticket = m.group(1)
+        r, _cat, err = await _request(s, "GET", url, allow_redirects=False, retries=0)
+        if r is None:
+            return ticket, callback, details, f"цепочка oauth: {err} [{CAT_NETWORK}]"
+        async with r:
+            body = await r.text()
+            cb = _callback_re().search(body)
+            if cb:
+                callback = cb.group(0)
+                break
+            if not ticket:
+                m = _TICKET_RE.search(str(r.url)) or _TICKET_RE.search(body)
+                if m:
+                    ticket = m.group(1)
+            if r.status in (301, 302, 303, 307, 308):
+                loc = r.headers.get("Location", "")
+                url = str(yarl.URL(loc, encoded=True).join(yarl.URL(str(r.url)))) if loc else ""
+                continue
+            break
+    return ticket, callback, details, ""
+
+
+async def _oauth_entry(s) -> tuple[str, str, str]:
+    """
+    Резервный вход: официально поддерживаемый OAuth authorize («Sign in with OpenAI»,
+    публичный client_id веб-входа) напрямую на auth.openai.com — без шага
+    chatgpt.com/api/auth/csrf, который может быть отклонён edge-защитой хоста.
+    Те же запросы, что делает браузер; защитные механизмы не обходятся.
+    Возвращает (ticket, callback, detail).
+    """
+    params = {
+        "client_id": AUTH_CLIENT_ID,
+        "response_type": "code",
+        "redirect_uri": f"{CHATGPT_BASE}/api/auth/callback/openai",
+        "scope": "openid profile email offline_access",
+    }
+    url = str(yarl.URL(f"{AUTH_BASE}/oauth/authorize").with_query(params))
+    detail = "oauth/authorize → "
+    for _ in range(8):
+        if not url:
+            break
+        r, cat, err = await _request(s, "GET", url, allow_redirects=False)
+        if r is None:
+            return "", "", detail + f"{err} [{CAT_NETWORK}]"
+        async with r:
+            loc = r.headers.get("Location", "")
+            body = await r.text(errors="replace")
+        cb = _callback_re().search(loc) or _callback_re().search(body)
+        if cb:
+            return "", cb.group(0), detail + "callback"
+        m = _TICKET_RE.search(loc) or _TICKET_RE.search(str(r.url)) or _TICKET_RE.search(body)
+        if m:
+            return m.group(1), "", detail + "ticket"
+        if r.status in (301, 302, 303, 307, 308):
+            url = str(yarl.URL(loc, encoded=True).join(yarl.URL(str(r.url)))) if loc else ""
+            continue
+        return "", "", detail + f"HTTP {r.status} [{_category_for(r.status, None, [])}]: " \
+                                "резервный вход не дал ticket/callback"
+    return "", "", detail + "цепочка прервана: ticket/callback не найдены"
+
+
 async def login_get_session_token(email_addr: str, password: str, totp_secret: str = "",
-                                  get_email_code=None) -> tuple[str, str]:
+                                  get_email_code=None, force: bool = False) -> tuple[str, str]:
     """
     Полноценный вход в chatgpt.com по логину/паролю.
     Возвращает (session_token, подробности); пустой token — вход не выполнен.
     get_email_code — async callable() -> str, если OpenAI попросит код из письма.
+    force=True — одна попытка независимо от кулдауна edge-блокировки (ручной /revoke).
+    Повторы внутри входа ограничены; при отказе edge-защиты (403 HTML) дальнейшие
+    автоматические попытки приостанавливаются кулдауном, карантин снимает только админ.
     """
     if not email_addr or not password:
         return "", "нет логина/пароля аккаунта — войти нельзя"
+    if not force and edge_cooldown_active():
+        return "", _cooldown_text()
     details: list[str] = []
     try:
         async with aiohttp.ClientSession(headers={"User-Agent": UA},
                                          cookie_jar=aiohttp.CookieJar(unsafe=True)) as s:
-            # 1) CSRF + старт NextAuth-входа через OpenAI
-            r = await s.get(f"{CHATGPT_BASE}/api/auth/csrf", timeout=aiohttp.ClientTimeout(total=20))
-            csrf, error = await _csrf_result(r)
-            if error:
-                return "", error
-            r = await s.post(f"{CHATGPT_BASE}/api/auth/signin/openai",
-                             data={"csrfToken": csrf, "callbackUrl": f"{CHATGPT_BASE}/"},
-                             allow_redirects=False, timeout=aiohttp.ClientTimeout(total=20))
-            if r.status not in (301, 302, 303, 307, 308):
-                return "", f"signin/openai: HTTP {r.status}"
-            url = str(r.headers.get("Location", ""))
-            details.append("signin/openai → oauth")
-
-            # 2) Цепочка авторизации: ищем ticket экрана входа (или сразу callback)
+            # 1) Точка входа: NextAuth (CSRF + signin + цепочка). При отказе доступа
+            #    (edge 403 HTML) или ошибке формата (поток изменён) — резервный вход
+            #    через официально поддерживаемый OAuth authorize на auth.openai.com.
             ticket, callback = "", ""
-            for _ in range(8):
-                if not url:
-                    break
-                cb = _CALLBACK_RE.search(url)
-                if cb:
-                    callback = cb.group(0)
-                    break
-                m = _TICKET_RE.search(url)
-                if m and not ticket:
-                    ticket = m.group(1)
-                async with s.get(url, allow_redirects=False,
-                                 timeout=aiohttp.ClientTimeout(total=20)) as r:
-                    body = await r.text()
-                    cb = _CALLBACK_RE.search(body)
-                    if cb:
-                        callback = cb.group(0)
-                        break
-                    if not ticket:
-                        m = _TICKET_RE.search(str(r.url)) or _TICKET_RE.search(body)
-                        if m:
-                            ticket = m.group(1)
-                    if r.status in (301, 302, 303, 307, 308):
-                        loc = r.headers.get("Location", "")
-                        url = str(yarl.URL(loc, encoded=True).join(yarl.URL(str(r.url)))) if loc else ""
-                        continue
-                    break
+            t1, c1, d1, e1 = await _nextauth_entry(s)
+            details.extend(d1)
+            if e1 and ("[access]" in e1 or "[format]" in e1):
+                t2, c2, d2 = await _oauth_entry(s)
+                details.append("резервный вход oauth/authorize: " + d2)
+                ticket, callback = t2, c2
+                if not ticket and not callback:
+                    return "", e1 + " | резервный вход не дал результата: " + d2
+            elif e1:
+                return "", e1
+            else:
+                ticket, callback = t1, c1
             if not ticket and not callback:
                 return "", "; ".join(details) + " | не нашли ticket экрана входа (поток изменён?)"
 
@@ -371,7 +650,7 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
                 loc = r.headers.get("Location", "")
                 if loc.startswith("http"):
                     urls.insert(0, loc)
-                cb = _CALLBACK_RE.search(blob) or next(
+                cb = _callback_re().search(blob) or next(
                     (u for u in urls if "code=" in u and "/api/auth/callback" in u), "")
                 if cb:
                     callback = cb.group(0) if hasattr(cb, "group") else cb
@@ -427,16 +706,25 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
                     hop = next((u for u in urls if u.startswith("http") and "code=" not in u), "")
                     if hop:
                         final = await _follow_chain(s, hop)
-                        cb = _CALLBACK_RE.search(final)
+                        cb = _callback_re().search(final)
                         if cb:
                             callback = cb.group(0)
 
             # 4) Завершение входа: NextAuth callback устанавливает cookie сессии
             if not callback:
                 return "", "; ".join(details) + " | вход не доведён до callback (поток изменён?)"
-            async with s.get(callback, allow_redirects=True,
-                             timeout=aiohttp.ClientTimeout(total=25)) as r:
+            r, _cat, err = await _request(s, "GET", callback, allow_redirects=True, retries=0,
+                                          timeout=aiohttp.ClientTimeout(total=25))
+            if r is None:
+                return "", "; ".join(details) + f" | callback: {err} [{CAT_NETWORK}]"
+            async with r:
                 details.append(f"callback → HTTP {r.status}")
+                if r.status in (401, 403):
+                    # сессию с этой сети получить нельзя: честно отказываемся, повторы стоп
+                    _edge_block_set(f"callback HTTP {r.status}")
+                    return "", "; ".join(details) + \
+                        (" | callback отклонён защитой хоста: завершить вход с этой сети "
+                         "невозможно, session-token не получен (повторы приостановлены)")
             token = _session_token_from_jar(s)
             if not token:
                 return "", "; ".join(details) + " | session-token cookie не установлен"
@@ -451,13 +739,15 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
 
 
 async def login_and_revoke_all(email_addr: str, password: str, totp_secret: str = "",
-                               get_email_code=None) -> tuple[bool, str]:
+                               get_email_code=None, force: bool = False) -> tuple[bool, str]:
     """
     «Система входа под конец сессии»: заходим в аккаунт по логину/паролю и свежим
     токеном закрываем ВСЕ сессии, включая сохранённую покупателем.
     Возвращает (подтверждён_ли_отзыв, детали).
+    force=True — одна попытка независимо от кулдауна edge-блокировки (ручной /revoke).
     """
-    token, detail = await login_get_session_token(email_addr, password, totp_secret, get_email_code)
+    token, detail = await login_get_session_token(email_addr, password, totp_secret,
+                                                  get_email_code, force=force)
     if not token:
         return False, f"вход не выполнен: {detail}"
     ok, rev_detail = await revoke_all_sessions(token)
