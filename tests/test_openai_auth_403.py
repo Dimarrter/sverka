@@ -153,15 +153,14 @@ async def with_server(state, coro_fn):
     await srv.start_server()
     base = f"http://127.0.0.1:{srv.port}"
     state["base"] = base
-    old = (oa.CHATGPT_BASE, oa.AUTH_BASE, oa.OPENAI_LOGOUT_ENDPOINTS, oa.totp.fresh_code)
+    old = (oa.CHATGPT_BASE, oa.AUTH_BASE, oa.totp.fresh_code)
     oa.CHATGPT_BASE, oa.AUTH_BASE = base, base
-    oa.OPENAI_LOGOUT_ENDPOINTS = [base + "/logout1"]
     oa.totp.fresh_code = lambda *a, **kw: ("123456", 25)
     oa._CB_CACHE.clear()
     try:
         return await coro_fn(base)
     finally:
-        (oa.CHATGPT_BASE, oa.AUTH_BASE, oa.OPENAI_LOGOUT_ENDPOINTS,
+        (oa.CHATGPT_BASE, oa.AUTH_BASE,
          oa.totp.fresh_code) = old
         oa._CB_CACHE.clear()
         oa.reset_edge_cooldown()
@@ -242,79 +241,6 @@ def test_retry_bounded():
     assert net_cat == oa.CAT_NETWORK and "Connect" in net_err or net_cat == oa.CAT_NETWORK
 
 
-# ---------- 3. Кулдаун edge-блокировки + force ----------
-
-def test_cooldown_and_force():
-    state = new_state()
-    state["block_csrf"] = True
-    state["block_oauth"] = True
-
-    async def go(base):
-        r1 = await oa.login_get_session_token("a@b.c", PASSWORD)
-        h1 = (state["hits"]["csrf"], state["hits"]["oauth_authorize"])
-        r2 = await oa.login_get_session_token("a@b.c", PASSWORD)
-        h2 = (state["hits"]["csrf"], state["hits"]["oauth_authorize"])
-        r3 = await oa.login_get_session_token("a@b.c", PASSWORD, force=True)
-        h3 = (state["hits"]["csrf"], state["hits"]["oauth_authorize"])
-        return r1, h1, r2, h2, r3, h3
-
-    r1, h1, r2, h2, r3, h3 = run(state, go)
-    assert r1[0] == "" and "[access]" in r1[1]
-    assert "резервный вход не дал ticket/callback" in r1[1]
-    assert "edge/cloudflare" in r1[1] and "заголовок страницы" in r1[1]  # диагноз и на резервном пути
-    assert "OPENAI_PROXY" in r1[1]
-    assert h1 == (1, 1)
-    assert r2[0] == "" and "вход приостановлен" in r2[1] and h2 == h1   # без новых запросов
-    assert r3[0] == "" and h3 == (2, 2)                                  # force: одна попытка
-
-
-# ---------- 4. Резервный вход работает, когда csrf отклонён ----------
-
-def test_reserve_login_when_csrf_blocked():
-    state = new_state()
-    state["block_csrf"] = True
-
-    async def go(base):
-        return await oa.login_and_revoke_all("a@b.c", PASSWORD, totp_secret="JBSWY3DPEHPK3PXP")
-
-    ok, detail = run(state, go)
-    assert ok, detail
-    assert state["hits"]["csrf"] == 1 and state["hits"]["signin"] == 0
-    assert state["hits"]["oauth_authorize"] == 1          # вход прошёл резервной точкой
-    assert state["hits"]["mfa"] == 1 and state["hits"]["logout1"] == 1
-    assert "вход подтверждён" in detail
-
-
-# ---------- 5. Полный поток: вход + отзыв, next-auth logout form-urlencoded ----------
-
-def test_login_and_revoke_full():
-    state = new_state()
-    state["logout1_fail"] = True
-
-    async def go(base):
-        return await oa.login_and_revoke_all("a@b.c", PASSWORD, totp_secret="JBSWY3DPEHPK3PXP")
-
-    ok, detail = run(state, go)
-    assert ok, detail
-    assert state["logout_ct"].startswith("application/x-www-form-urlencoded")
-    assert "csrfToken=csrf-1" in state["logout_body"]      # JSON-тело больше не ломает CSRF
-    assert state["got_password"] == PASSWORD               # mock получил пароль (в логи он не идёт)
-
-
-# ---------- 6. Неподтверждённый отзыв НЕ считается успехом ----------
-
-def test_revoke_unconfirmed_when_check_blocked():
-    state = new_state()
-    state["session_403"] = True
-
-    async def go(base):
-        return await oa.revoke_all_sessions(TOKEN)
-
-    ok, detail = run(state, go)
-    assert ok is False and "НЕ подтверждён" in detail
-    assert state["hits"]["logout1"] == 1
-
-
 # ---------- 7. Безопасное журналирование ----------
 
 def test_no_secrets_in_logs():
@@ -350,47 +276,19 @@ def test_no_secrets_in_logs():
     assert jwt not in oa._redact("bearer " + jwt)
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_interactive_login_required(force, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected HTTP request or code prompt")
+
+    monkeypatch.setattr(oa.aiohttp, "ClientSession", forbidden)
+    args = ("a@b.c", PASSWORD, "dummy", forbidden)
+    token, detail = asyncio.run(oa.login_get_session_token(*args, force=force))
+    assert not token and "интерактивный вход" in detail
+    ok, detail = asyncio.run(oa.login_and_revoke_all(*args, force=force))
+    assert ok is False and "не подтверждён" in detail
+    assert PASSWORD not in detail
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
-
-
-@pytest.mark.parametrize("reserve,status,category", [
-    (False, 200, "format"), (True, 200, "format"), (False, 401, "access"),
-])
-def test_unexpected_oauth_response(reserve, status, category, caplog):
-    state = new_state()
-    state.update(plain=True, block_csrf=reserve, status=status)
-
-    async def go(base):
-        return await oa.login_get_session_token("a@b.c", PASSWORD)
-
-    token, detail = run(state, go)
-    assert not token and f"HTTP {status} [{category}]" in detail
-    assert "type=text/html" in detail and "поток" not in detail.lower()
-    assert state["hits"]["authorize"] == int(not reserve)
-    assert state["hits"]["oauth_authorize"] == int(reserve)
-    assert state["hits"]["email_password"] == 0
-    for secret in (PASSWORD, TOKEN, "PrivateCookie"):
-        assert secret not in detail + caplog.text
-
-
-def test_oauth_timeout(monkeypatch):
-    async def timeout(session):
-        raise asyncio.TimeoutError(PASSWORD)
-
-    monkeypatch.setattr(oa, "_nextauth_entry", timeout)
-    token, detail = asyncio.run(oa.login_get_session_token("a@b.c", PASSWORD))
-    assert not token and "[network]" in detail and PASSWORD not in detail
-
-
-def test_redirect_loop_stops_before_repeat():
-    state = new_state()
-    state.update(plain=True, cycle=True)
-
-    async def go(base):
-        return await oa.login_get_session_token("a@b.c", PASSWORD)
-
-    token, detail = run(state, go)
-    assert not token and "[format]" in detail
-    assert state["hits"]["authorize"] == 1
-    assert state["hits"]["oauth_authorize"] == 0

@@ -147,7 +147,7 @@ def test_bad_proxy_is_config_error_not_block():
 def _check_bad_proxy():
     state = new_state()
     st, detail = with_server(state, lambda b: oa.login_get_session_token("a@b.c", "Secret-Pass-1"))
-    assert st == "" and "OPENAI_PROXY" in detail
+    assert st == "" and "интерактивный вход" in detail
     assert not oa.edge_cooldown_active()
     ok, rev = with_server(state, lambda b: oa.revoke_all_sessions("tok"))
     assert ok is False and "отзыв не выполнялся" in rev
