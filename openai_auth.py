@@ -169,6 +169,68 @@ _TICKET_RE = re.compile(r"[?&]ticket=([^&\s\"'<>]+)")
 _CALLBACK_RE = re.compile(r"https://chatgpt\.com/api/auth/callback/[^\s\"'<>]*code=[^\s\"'<>]+")
 
 
+async def _csrf_result(r):
+    """Only expose known error categories and safe correlation metadata."""
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    mime = r.content_type
+    if mime not in ("application/json", "application/problem+json", "text/html", "text/plain"):
+        mime = "другой или неизвестный"
+    data = None
+    reason = "сервер не указал распознанную причину"
+    if r.status == 200 or mime in ("application/json", "application/problem+json"):
+        try:
+            if r.status == 200:
+                data = await r.json(content_type=None)
+            else:
+                # Bound diagnostic reads even for compressed or chunked responses.
+                raw = await asyncio.wait_for(r.content.readexactly(8193), timeout=2)
+                reason = "ответ больше 8 КиБ, разбор пропущен"
+        except asyncio.IncompleteReadError as exc:
+            if r.status != 200:
+                try:
+                    data = json.loads(exc.partial)
+                except (ValueError, RecursionError):
+                    reason = "ошибка разбора JSON"
+            else:
+                reason = "неполный ответ"
+        except (ValueError, RecursionError):
+            reason = "ошибка разбора JSON"
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            reason = "не удалось прочитать ответ вовремя или полностью"
+
+    if isinstance(data, dict):
+        token = data.get("csrfToken")
+        if r.status == 200 and isinstance(token, str) and token.strip():
+            return token, ""
+        error = data.get("error", data)
+        code = error.get("code") if isinstance(error, dict) else error
+        known = ("access_denied", "permission_denied", "forbidden", "rate_limit_exceeded",
+                 "unsupported_country_region_territory", "service_unavailable")
+        if code in known:
+            reason = f"код сервера {code}"
+        elif r.status == 200:
+            reason = "поле csrfToken отсутствует, пустое или имеет неверный тип"
+    elif data is not None:
+        reason = "неожиданная структура JSON"
+    elif mime == "text/html" and r.status != 200:
+        reason = "получена HTML-страница, причина не установлена"
+
+    hint = "Проверьте доступность сервиса и передайте время и ID в поддержку."
+    if r.status == 403:
+        hint = "Доступ запрещён до проверки пароля и 2FA. Проверьте доступ в официальном интерфейсе. При повторении передайте время и ID в поддержку."
+    elif r.status == 200:
+        hint = "Проверьте формат ответа. HTTP 200 не подтвердил получение CSRF."
+    elif r.status == 429:
+        hint = "Лимит запросов. Приостановите повторные попытки."
+    request_id = r.headers.get("x-request-id", "")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{8,96}", request_id):
+        request_id = "нет"
+    return "", (f"csrf: HTTP {r.status} — {reason}. {stamp}, ID запроса={request_id}, "
+                f"тип={mime}, перенаправлений={len(r.history)}. {hint}")
+
+
 async def _safe_json(r):
     try:
         return await r.json(content_type=None)
@@ -249,9 +311,9 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
                                          cookie_jar=aiohttp.CookieJar(unsafe=True)) as s:
             # 1) CSRF + старт NextAuth-входа через OpenAI
             r = await s.get(f"{CHATGPT_BASE}/api/auth/csrf", timeout=aiohttp.ClientTimeout(total=20))
-            csrf = ((await _safe_json(r) or {}).get("csrfToken", "")) if r.status == 200 else ""
-            if not csrf:
-                return "", f"csrf: HTTP {r.status}"
+            csrf, error = await _csrf_result(r)
+            if error:
+                return "", error
             r = await s.post(f"{CHATGPT_BASE}/api/auth/signin/openai",
                              data={"csrfToken": csrf, "callbackUrl": f"{CHATGPT_BASE}/"},
                              allow_redirects=False, timeout=aiohttp.ClientTimeout(total=20))
