@@ -1,11 +1,8 @@
+# Секреты и локальные артефакты — никогда не коммитить (см. README)
 .env
 .enc
-bot.db
-venv/
-__pycache__/
-*.log
-*.db*
 accounts.txt
-
+*.db
 .venv/
-.pytest_cache/
+__pycache__/
+.scenario_rental_10r_last/
