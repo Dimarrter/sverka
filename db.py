@@ -44,7 +44,10 @@ def init_db():
             mode TEXT DEFAULT 'password',       -- password | cookie
             note TEXT DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 1,
-            added_at REAL NOT NULL DEFAULT 0
+            added_at REAL NOT NULL DEFAULT 0,
+            quarantined INTEGER NOT NULL DEFAULT 0,   -- 1 = отзыв предыдущего доступа не подтверждён
+            quarantine_reason TEXT DEFAULT '',
+            quarantine_at REAL NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS users (
             tg_id INTEGER PRIMARY KEY,
@@ -91,6 +94,9 @@ def init_db():
             ("mode", "TEXT DEFAULT 'password'"),
             ("enabled", "INTEGER NOT NULL DEFAULT 1"),
             ("added_at", "REAL NOT NULL DEFAULT 0"),
+            ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
+            ("quarantine_reason", "TEXT DEFAULT ''"),
+            ("quarantine_at", "REAL NOT NULL DEFAULT 0"),
         ):
             if col not in acc_cols:
                 c.execute(f"ALTER TABLE accounts ADD COLUMN {col} {ddl}")
@@ -161,7 +167,7 @@ def add_account(email, password="", mail_password="", imap_host="", session_toke
 
 def update_account(email, **fields):
     allowed = {"password", "mail_password", "imap_host", "session_token", "mode", "note", "enabled",
-               "totp_secret"}
+               "totp_secret", "quarantined", "quarantine_reason", "quarantine_at"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return False
@@ -169,6 +175,17 @@ def update_account(email, **fields):
         cur = c.execute(
             f"UPDATE accounts SET {','.join(k + '=?' for k in sets)} WHERE email=?",
             (*sets.values(), email),
+        )
+        return cur.rowcount > 0
+
+
+def set_quarantine(email, on: bool, reason: str = ""):
+    """Карантин аккаунта: выдача заблокирована, пока прекращение предыдущего доступа
+    не подтверждено (успешный отзыв сессий ботом или действие администратора)."""
+    with db() as c:
+        cur = c.execute(
+            "UPDATE accounts SET quarantined=?, quarantine_reason=?, quarantine_at=? WHERE email=?",
+            (int(bool(on)), (reason or "")[:300] if on else "", time.time() if on else 0.0, email),
         )
         return cur.rowcount > 0
 
@@ -195,11 +212,16 @@ def list_accounts():
 
 
 def free_account():
-    """Первый включённый аккаунт без активной аренды, который реально можно выдать."""
+    """Первый включённый аккаунт без активной аренды, который реально можно выдать.
+
+    Карантин (quarantined=1) — отзыв предыдущего доступа не подтверждён —
+    такой аккаунт не выдаётся, пока админ не снимет карантин (/release)
+    или бот не отзовёт сессии сам (/revoke).
+    """
     with db() as c:
         row = c.execute("""
             SELECT a.* FROM accounts a
-            WHERE a.enabled=1
+            WHERE a.enabled=1 AND COALESCE(a.quarantined,0)=0
               AND (a.password<>'' OR (a.mode='cookie' AND a.session_token<>''))
               AND NOT EXISTS (SELECT 1 FROM rentals r WHERE r.account_id=a.id AND r.active=1)
             ORDER BY a.id LIMIT 1
@@ -211,7 +233,7 @@ def free_accounts_count():
     with db() as c:
         return c.execute("""
             SELECT count(*) FROM accounts a
-            WHERE a.enabled=1
+            WHERE a.enabled=1 AND COALESCE(a.quarantined,0)=0
               AND (a.password<>'' OR (a.mode='cookie' AND a.session_token<>''))
               AND NOT EXISTS (SELECT 1 FROM rentals r WHERE r.account_id=a.id AND r.active=1)
         """).fetchone()[0]
@@ -241,14 +263,17 @@ def upsert_user(tg_id, username=""):
 
 # ---------------- Аренды ----------------
 
-def create_rental(account_id, buyer_id, buyer_name, order_id, chat_id, hours):
+def create_rental(account_id, buyer_id, buyer_name, order_id, chat_id, hours, duration_seconds=None):
+    """duration_seconds — точная длительность в секундах (секундные тест-лоты);
+    если не задана — hours*3600. В hours всё равно пишется эквивалент в часах."""
     now = time.time()
+    ends = now + (float(duration_seconds) if duration_seconds is not None else hours * 3600)
     with db() as c:
         cur = c.execute("""
             INSERT INTO rentals(account_id,buyer_id,buyer_name,funpay_order_id,chat_id,hours,
                                 started_at,ends_at,active)
             VALUES(?,?,?,?,?,?,?,?,1)
-        """, (account_id, buyer_id, buyer_name, order_id, chat_id, hours, now, now + hours * 3600))
+        """, (account_id, buyer_id, buyer_name, order_id, chat_id, hours, now, ends))
         return cur.lastrowid
 
 
@@ -378,6 +403,7 @@ def stats():
                   AND mode<>'cookie'""").fetchone()[0],
             "kicked_ok": c.execute("SELECT count(*) FROM rentals WHERE kicked=1 AND kick_ok=1").fetchone()[0],
             "kick_fail": c.execute("SELECT count(*) FROM rentals WHERE kicked=1 AND kick_ok=0").fetchone()[0],
+            "quarantined": c.execute("SELECT count(*) FROM accounts WHERE quarantined=1").fetchone()[0],
         }
 
 

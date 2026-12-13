@@ -23,10 +23,15 @@
 в OpenAI требует доступа к почтовому ящику аккаунта (письмо со ссылкой/кодом),
 а почта покупателю не передаётся. Код входа из письма бот выдаёт один раз.
 """
+import asyncio
+import json
 import logging
+import re
 
 import aiohttp
+import yarl
 
+import totp
 from config import OPENAI_LOGOUT_ENDPOINTS
 
 log = logging.getLogger("openai")
@@ -140,7 +145,277 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {e}"
 
 
+# ---------------- Вход по логину/паролю (отзыв-фолбэк) ----------------
+#
+# Сценарий из жизни: покупатель после выдачи данных завершает ВСЕ сессии аккаунта
+# («выйти со всех устройств»), включая сессию владельца, а свою сохраняет.
+# Сохранённый session-token умирает вместе с сессией владельца, и отзыв по нему
+# невозможен. Ответ бота: под конец аренды он ВХОДИТ в аккаунт заново по логину и
+# паролю (при запросе — код 2FA считается из TOTP-ключа, либо код из письма
+# забирается по IMAP), получает СВЕЖИЙ __Secure-next-auth.session-token и уже им
+# вызывает «выйти со всех устройств». Так покупатель гарантированно выкидывается,
+# даже если первоначальный токен был убит или его никогда не было.
+#
+# Поток NextAuth/auth.openai.com приватный и может меняться — все шаги best-effort
+# с честными текстами ошибок: недоподтверждённый отказ важнее ложного успеха.
+# Если прекратить доступ не удалось ничем, что можно подтвердить, engine помещает
+# аккаунт в карантин и уведомляет администратора.
+
+from config import LOGIN_EMAIL_CODE_TRIES, LOGIN_EMAIL_CODE_WAIT_SECONDS
+
+AUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"  # публичный client_id веб-входа ChatGPT
+SESSION_COOKIE = "__Secure-next-auth.session-token"
+_TICKET_RE = re.compile(r"[?&]ticket=([^&\s\"'<>]+)")
+_CALLBACK_RE = re.compile(r"https://chatgpt\.com/api/auth/callback/[^\s\"'<>]*code=[^\s\"'<>]+")
+
+
+async def _safe_json(r):
+    try:
+        return await r.json(content_type=None)
+    except Exception:
+        return {}
+
+
+def _err_text(data) -> str:
+    if isinstance(data, dict):
+        err = data.get("error") or data.get("message") or data.get("code") or ""
+        return json.dumps(err, ensure_ascii=False)[:160] if err else ""
+    return str(data)[:160]
+
+
+def _extract_urls(data) -> list[str]:
+    """URL-перенаправления из ответа auth.openai.com (redirect_to и любые ссылки)."""
+    urls = []
+    if isinstance(data, dict):
+        for key in ("redirect_to", "redirect", "url"):
+            v = data.get(key)
+            if isinstance(v, str) and v.startswith("http"):
+                urls.append(v)
+        for v in data.values():
+            urls.extend(_extract_urls(v))
+    elif isinstance(data, (list, tuple)):
+        for v in data:
+            urls.extend(_extract_urls(v))
+    elif isinstance(data, str):
+        urls.extend(_CALLBACK_RE.findall(data))
+    return urls
+
+
+def _session_token_from_jar(session) -> str:
+    """Собирает session-token из cookie-jar, включая разрезанный NextAuth (.0/.1)."""
+    jar = session.cookie_jar.filter_cookies(yarl.URL(CHATGPT_BASE))
+    if SESSION_COOKIE in jar:
+        return jar[SESSION_COOKIE].value
+    parts = []
+    idx = 0
+    while f"{SESSION_COOKIE}.{idx}" in jar:
+        parts.append((idx, jar[f"{SESSION_COOKIE}.{idx}"].value))
+        idx += 1
+    if parts:
+        return "; ".join(f"{SESSION_COOKIE}.{i}={v}" for i, v in parts)
+    return ""
+
+
+async def _follow_chain(session, url: str, max_hops: int = 8) -> str:
+    """Идёт по GET-редиректам до конца; возвращает финальный URL."""
+    for _ in range(max_hops):
+        if not url:
+            break
+        try:
+            async with session.get(url, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=20)) as r:
+                if r.status in (301, 302, 303, 307, 308):
+                    loc = r.headers.get("Location", "")
+                    url = str(yarl.URL(loc, encoded=True).join(yarl.URL(str(r.url)))) if loc else ""
+                    continue
+                return url
+        except Exception:
+            return url
+    return url
+
+
+async def login_get_session_token(email_addr: str, password: str, totp_secret: str = "",
+                                  get_email_code=None) -> tuple[str, str]:
+    """
+    Полноценный вход в chatgpt.com по логину/паролю.
+    Возвращает (session_token, подробности); пустой token — вход не выполнен.
+    get_email_code — async callable() -> str, если OpenAI попросит код из письма.
+    """
+    if not email_addr or not password:
+        return "", "нет логина/пароля аккаунта — войти нельзя"
+    details: list[str] = []
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": UA},
+                                         cookie_jar=aiohttp.CookieJar(unsafe=True)) as s:
+            # 1) CSRF + старт NextAuth-входа через OpenAI
+            r = await s.get(f"{CHATGPT_BASE}/api/auth/csrf", timeout=aiohttp.ClientTimeout(total=20))
+            csrf = ((await _safe_json(r) or {}).get("csrfToken", "")) if r.status == 200 else ""
+            if not csrf:
+                return "", f"csrf: HTTP {r.status}"
+            r = await s.post(f"{CHATGPT_BASE}/api/auth/signin/openai",
+                             data={"csrfToken": csrf, "callbackUrl": f"{CHATGPT_BASE}/"},
+                             allow_redirects=False, timeout=aiohttp.ClientTimeout(total=20))
+            if r.status not in (301, 302, 303, 307, 308):
+                return "", f"signin/openai: HTTP {r.status}"
+            url = str(r.headers.get("Location", ""))
+            details.append("signin/openai → oauth")
+
+            # 2) Цепочка авторизации: ищем ticket экрана входа (или сразу callback)
+            ticket, callback = "", ""
+            for _ in range(8):
+                if not url:
+                    break
+                cb = _CALLBACK_RE.search(url)
+                if cb:
+                    callback = cb.group(0)
+                    break
+                m = _TICKET_RE.search(url)
+                if m and not ticket:
+                    ticket = m.group(1)
+                async with s.get(url, allow_redirects=False,
+                                 timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    body = await r.text()
+                    cb = _CALLBACK_RE.search(body)
+                    if cb:
+                        callback = cb.group(0)
+                        break
+                    if not ticket:
+                        m = _TICKET_RE.search(str(r.url)) or _TICKET_RE.search(body)
+                        if m:
+                            ticket = m.group(1)
+                    if r.status in (301, 302, 303, 307, 308):
+                        loc = r.headers.get("Location", "")
+                        url = str(yarl.URL(loc, encoded=True).join(yarl.URL(str(r.url)))) if loc else ""
+                        continue
+                    break
+            if not ticket and not callback:
+                return "", "; ".join(details) + " | не нашли ticket экрана входа (поток изменён?)"
+
+            # 3) Логин/пароль
+            if ticket:
+                r = await s.post(f"{AUTH_BASE}/api/accounts/email_password",
+                                 json={"email": email_addr, "password": password,
+                                       "ticket": ticket, "auth_mode": "login", "language": "ru"},
+                                 allow_redirects=False, timeout=aiohttp.ClientTimeout(total=20))
+                details.append(f"email_password → HTTP {r.status}")
+                data = await _safe_json(r)
+                if r.status >= 400:
+                    return "", "; ".join(details) + f" | отказ при вводе пароля: {_err_text(data)}"
+                m = _TICKET_RE.search(r.headers.get("Location", ""))
+                if m:
+                    ticket = m.group(1)
+                blob = json.dumps(data, ensure_ascii=False) if isinstance(data, (dict, list)) else str(data)
+                urls = _extract_urls(data)
+                loc = r.headers.get("Location", "")
+                if loc.startswith("http"):
+                    urls.insert(0, loc)
+                cb = _CALLBACK_RE.search(blob) or next(
+                    (u for u in urls if "code=" in u and "/api/auth/callback" in u), "")
+                if cb:
+                    callback = cb.group(0) if hasattr(cb, "group") else cb
+                elif "authenticator" in blob or "/mfa" in " ".join(urls):
+                    # 2FA приложением (TOTP)
+                    if not totp_secret:
+                        return "", "; ".join(details) + " | запрошен код 2FA, а TOTP-ключ не задан"
+                    code, _left = totp.fresh_code(totp_secret, min_remaining=5, max_wait=0)
+                    if not code:
+                        return "", "; ".join(details) + " | не удалось посчитать код 2FA из ключа"
+                    r = await s.post(f"{AUTH_BASE}/api/accounts/mfa/authenticator",
+                                     json={"ticket": ticket, "code": code},
+                                     allow_redirects=False, timeout=aiohttp.ClientTimeout(total=20))
+                    details.append(f"mfa/authenticator → HTTP {r.status}")
+                    if r.status >= 400:
+                        return "", "; ".join(details) + " | код 2FA не принят"
+                    data = await _safe_json(r)
+                    urls = _extract_urls(data)
+                    if r.headers.get("Location", "").startswith("http"):
+                        urls.insert(0, r.headers["Location"])
+                    cb = next((u for u in urls if "code=" in u and "/api/auth/callback" in u), "")
+                    if cb:
+                        callback = cb
+                elif "email_code" in blob or "email_code" in " ".join(urls):
+                    # код из письма
+                    if get_email_code is None:
+                        return "", "; ".join(details) + " | запрошен код из письма, а доступ к почте не настроен"
+                    await s.post(f"{AUTH_BASE}/api/accounts/email_code/authorize",
+                                 json={"ticket": ticket}, timeout=aiohttp.ClientTimeout(total=20))
+                    got = ""
+                    for _ in range(max(1, LOGIN_EMAIL_CODE_TRIES)):
+                        got = (await get_email_code()) or ""
+                        if got:
+                            break
+                        await asyncio.sleep(LOGIN_EMAIL_CODE_WAIT_SECONDS)
+                    if not got:
+                        return "", "; ".join(details) + " | письмо с кодом не получено по IMAP"
+                    r = await s.post(f"{AUTH_BASE}/api/accounts/email_code/verify",
+                                     json={"ticket": ticket, "code": got},
+                                     allow_redirects=False, timeout=aiohttp.ClientTimeout(total=20))
+                    details.append(f"email_code/verify → HTTP {r.status}")
+                    if r.status >= 400:
+                        return "", "; ".join(details) + " | email-код не принят"
+                    data = await _safe_json(r)
+                    urls = _extract_urls(data)
+                    if r.headers.get("Location", "").startswith("http"):
+                        urls.insert(0, r.headers["Location"])
+                    cb = next((u for u in urls if "code=" in u and "/api/auth/callback" in u), "")
+                    if cb:
+                        callback = cb
+                else:
+                    # возможно, один промежуточный redirect_to ведёт к callback
+                    hop = next((u for u in urls if u.startswith("http") and "code=" not in u), "")
+                    if hop:
+                        final = await _follow_chain(s, hop)
+                        cb = _CALLBACK_RE.search(final)
+                        if cb:
+                            callback = cb.group(0)
+
+            # 4) Завершение входа: NextAuth callback устанавливает cookie сессии
+            if not callback:
+                return "", "; ".join(details) + " | вход не доведён до callback (поток изменён?)"
+            async with s.get(callback, allow_redirects=True,
+                             timeout=aiohttp.ClientTimeout(total=25)) as r:
+                details.append(f"callback → HTTP {r.status}")
+            token = _session_token_from_jar(s)
+            if not token:
+                return "", "; ".join(details) + " | session-token cookie не установлен"
+
+            # 5) Честная проверка живости выданной сессии
+            alive, why = await _session_alive(s, token)
+            if alive is not True:
+                return "", "; ".join(details) + f" | токен выдан, но не живой ({why})"
+            return token, "; ".join(details) + " | вход подтверждён"
+    except Exception as e:
+        return "", f"исключение при входе: {type(e).__name__}: {e}"
+
+
+async def login_and_revoke_all(email_addr: str, password: str, totp_secret: str = "",
+                               get_email_code=None) -> tuple[bool, str]:
+    """
+    «Система входа под конец сессии»: заходим в аккаунт по логину/паролю и свежим
+    токеном закрываем ВСЕ сессии, включая сохранённую покупателем.
+    Возвращает (подтверждён_ли_отзыв, детали).
+    """
+    token, detail = await login_get_session_token(email_addr, password, totp_secret, get_email_code)
+    if not token:
+        return False, f"вход не выполнен: {detail}"
+    ok, rev_detail = await revoke_all_sessions(token)
+    if ok:
+        return True, f"{detail}; отзыв всех сессий: {rev_detail}"
+    return False, f"{detail}; но отзыв не подтверждён: {rev_detail}"
+
+
 # ---------------- Тексты сообщений (FunPay — обычный текст) ----------------
+
+
+def hours_label(hours: float) -> str:
+    """Красивая длительность: минуты для коротких (тест-лот 120 с), часы для обычных."""
+    try:
+        h = float(hours)
+    except (TypeError, ValueError):
+        return str(hours)
+    if 0 < h < 1:
+        return f"{max(1, round(h * 60))} мин"
+    return f"{h:g} ч"
 
 def delivery_text_password(order_id: str, email_addr: str, password: str, hours: float, ends_str: str,
                            code_mode: str = "email") -> str:
@@ -163,7 +438,7 @@ def delivery_text_password(order_id: str, email_addr: str, password: str, hours:
         how = ("Если сайт попросит код подтверждения — напишите в этот чат слово: код, "
                "продавец подключится и поможет вручную.")
     return (
-        f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours:g} ч.\n\n"
+        f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours_label(hours)}.\n\n"
         f"🔑 Данные для входа:\n"
         f"Логин (email): {email_addr}\n"
         f"Пароль: {password}\n\n"
@@ -182,7 +457,7 @@ def delivery_text_password(order_id: str, email_addr: str, password: str, hours:
 
 def delivery_text_cookie(order_id: str, email_addr: str, session_token: str, hours: float, ends_str: str) -> str:
     return (
-        f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours:g} ч.\n\n"
+        f"✅ Заказ #{order_id} оплачен. Аренда ChatGPT Plus — {hours_label(hours)}.\n\n"
         f"🔑 Вход БЕЗ пароля — через готовую сессию:\n"
         f"1. Откройте chatgpt.com в браузере с поддержкой расширений "
         f"(Chrome / Edge / Kiwi Browser / Yandex Browser).\n"
@@ -267,7 +542,7 @@ def refund_text(order_id: str) -> str:
 
 def extended_text(order_id: str, hours: float, ends_str: str) -> str:
     return (
-        f"✅ Оплата получена (заказ #{order_id}). Аренда продлена на {hours:g} ч — "
+        f"✅ Оплата получена (заказ #{order_id}). Аренда продлена на {hours_label(hours)} — "
         f"аккаунт тот же, теперь активен до {ends_str}."
     )
 

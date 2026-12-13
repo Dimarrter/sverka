@@ -13,7 +13,7 @@ FastGoMarket · FunPay-автовыдача аренды ChatGPT Plus + Telegram
     («выйти со всех устройств») и сообщение «аренда окончена» в чат FunPay;
   * возврат заказа -> досрочное завершение с отзывом доступа;
   * Telegram (необязательно): каталог, учёт аккаунтов, ручные команды админа
-    (/addacc, /totp, /token, /rotate, /code, /end, /deliver, /resend, /stats…).
+    (/addacc, /totp, /token, /rotate, /code, /end, /deliver, /resend, /release, /revoke, /stats…).
 
 Запуск: python bot.py  (настройки в .env / .enc, список аккаунтов в accounts.txt).
 """
@@ -189,6 +189,8 @@ async def screen(page, user, admin):
         for a in db.list_accounts():
             busy = a["busy_order"]
             mark = "🔴" if busy else ("🟢" if a["enabled"] else "⚪")
+            if a.get("quarantined"):
+                mark = "🚫"  # отзыв предыдущего доступа не подтверждён — выдача закрыта
             code = "2fa✓" if a.get("totp_secret") else ("почта✓" if a["mail_password"] else "код✗")
             tok = "token✓" if a["session_token"] else "token✗"
             line = f"{mark} {escape(a['email'])} · {a['mode']} · {code} · {tok}"
@@ -240,7 +242,8 @@ async def screen(page, user, admin):
                 f"· с ключом 2FA: {s['totp_accounts']} · с почтой: {s['mail_accounts']}{no_code}\n"
                 f"Активных аренд: {s['active']}\nВсего аренд: {s['total']} · часов: {s['hours']:g}\n"
                 f"Кодов выдано: {s['codes']} (2FA: {s['codes_totp']} · из письма: {s['codes_email']})\n"
-                f"Отзывов сессий: ✅ {s['kicked_ok']} · ⚠️ вручную {s['kick_fail']}")
+                f"Отзывов сессий: ✅ {s['kicked_ok']} · ⚠️ вручную {s['kick_fail']}"
+                f"\n🚫 В карантине: {s.get('quarantined', 0)} (/release email — снять, /revoke email — отозвать входом)")
         rows = [[button("Обновить", "stats")]]
     elif page == "health" and admin:
         last = f"{int(now - worker.last_ok)} с назад" if worker.last_ok else "ещё не было"
@@ -444,15 +447,47 @@ async def cmd_rotate(m: Message, command: CommandObject):
         return
     email_addr, new_password = args[0].strip(), args[1].strip()
     ok = db.update_account(email_addr, password=new_password, session_token="", enabled=1, note="")
+    if ok:
+        db.set_quarantine(email_addr, False)  # смена пароля выбрасывает все сессии — доступ подтверждён
     try:
         await m.delete()
     except Exception:
         pass
     if ok:
-        await m.answer(f"✅ Пароль обновлён, аккаунт снова в выдаче: {escape(email_addr)}.\n"
+        await m.answer(f"✅ Пароль обновлён, карантин снят, аккаунт снова в выдаче: {escape(email_addr)}.\n"
                        f"Не забудьте также обновить session-token: /token {escape(email_addr)} <token>")
     else:
         await m.answer("Аккаунт не найден: " + escape(email_addr))
+
+
+@router.message(Command("release", "unquarantine"))
+async def cmd_release(m: Message, command: CommandObject):
+    """Снять карантин вручную: админ подтверждает, что доступ покупателя закрыт."""
+    if not is_admin(m):
+        return
+    email_addr = (command.args or "").strip()
+    if not email_addr:
+        await m.answer("Формат: /release email — снять карантин (только если вы вручную закрыли "
+                       "все сессии/сменили пароль покупателю).\n"
+                       "/revoke email — бот сам войдёт в аккаунт по логину/паролю и отзовёт все сессии.")
+        return
+    result = await asyncio.to_thread(engine.admin_release, email_addr)
+    await m.answer(escape(result))
+
+
+@router.message(Command("revoke"))
+async def cmd_revoke(m: Message, command: CommandObject):
+    """Ручной запуск фолбэка: вход в аккаунт по логину/паролю → «выйти со всех устройств»."""
+    if not is_admin(m):
+        return
+    email_addr = (command.args or "").strip()
+    if not email_addr:
+        await m.answer("Формат: /revoke email — бот войдёт в аккаунт по логину/паролю (код 2FA "
+                       "возьмёт из TOTP-ключа или письма), закроет ВСЕ сессии и снимет карантин.")
+        return
+    await m.answer("Пытаюсь войти и отозвать все сессии…")
+    result = await asyncio.to_thread(engine.admin_revoke, email_addr)
+    await m.answer(escape(result))
 
 
 @router.message(Command("mode"))

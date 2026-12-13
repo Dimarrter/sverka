@@ -2,36 +2,36 @@
 """
 Тестовый сценарий аренды «Placeholder» — 10 рублей, ровно 120 секунд.
 
-Изолированный тест-харнес: НЕ меняет тарифы, тексты и логику бота, а запускает
-боевые модули (db.py / engine.py / openai_auth.py) в отдельной временной базе
-данных на ФИКТИВНЫХ данных. Никакой реальной авторизации, никаких настоящих
-паролей/токенов и сетевых запросов к OpenAI/FunPay: отзыв сессий, чат FunPay и
-Telegram-уведомления админа — заглушки, пишущие в журнал.
+Изолированный тест-харнес: боевые модули (db.py / engine.py / openai_auth.py)
+работают КАК В ПРОДАКШЕНЕ, но в отдельной временной базе и с подменёнными сетевыми
+функциями OpenAI (отзыв сессий и вход по логину/паролю — имитация по world.json).
+Никаких реальных авторизаций, паролей и токенов: все данные фиктивные
+(example.invalid / FAKE-* / fake-*), чат FunPay и Telegram админа — журнал на диске.
 
-Проверяемые свойства:
-  1. Имитация оплаты тестового лота (10 ₽) и автовыдача фиктивного аккаунта.
-  2. Длительность аренды — ровно 120 секунд (ends_at - started_at == 120.0).
-  3. Таймер: предупреждение и уведомление об окончании по факту, а не по памяти
-     процесса — состояние переживает РЕАЛЬНЫЕ перезапуски (отдельные процессы).
-  4. Три исхода отзыва доступа (главная проблема ТЗ):
-       • TEST10R-01 — отзыв подтверждён (токен «жив» до конца, «logout all» сработал);
-       • TEST10R-02 — покупатель досрочно завершил ВСЕ сессии, включая сессию
-         владельца: токен умер, подтверждение отзыва получить невозможно;
-       • TEST10R-03 — у аккаунта изначально не было session-token (сессии владельца
-         нет) — отсутствие сессии владельца НЕ является доказательством
-         завершения сессии покупателя.
-  5. Повторная выдача: какие аккаунты текущая логика отдаёт следующему покупателю
-     после незавершённого отзыва (фиксация риска), и демонстрация карантинного
-     обхода средствами существующих примитивов (enabled=0), при котором такой
-     аккаунт повторно НЕ выдаётся, а заказ встаёт в очередь.
+Проверяемые сценарии (все — реальным кодом бота на реальной арендной базе):
+  TEST10R-01  отзыв по session-token подтверждён           → аренда закрыта, токен стёрт,
+                                                            выдача аккаунта доступна снова
+  TEST10R-02  покупатель завершил ВСЕ сессии (в т.ч. сессию
+              владельца), свою сохранил; пароль у аккаунта
+              покупатель тоже сменил → вход-фолбэк невозможен → kick_ok=0, аккаунт
+              АВТОМАТИЧЕСКИ в карантине, не выдаётся дальше
+  TEST10R-03  у аккаунта сессии владельца не было вовсе
+              (нет session-token) и вход-фолбэк не подтверждён → карантин
+  TEST10R-04  покупатель выкинул сессию владельца, НО пароль не менял:
+              бот под конец аренды САМ вошёл по логину/паролю (TOTP), получил
+              свежий токен и закрыл ВСЕ сессии → доступ подтверждён, карантина нет
+
+Плюс: имитация оплаты лота «Placeholder» (10 ₽), длительность ровно 120 с через
+боевой путь FUNPAY_TITLE_SECONDS, таймер и уведомления переживают РЕАЛЬНЫЕ
+перезапуски процесса (фаза run запускается несколько раз новыми процессами),
+команды админа /release и /revoke (engine.admin_release / admin_revoke).
 
 Запуск из корня репозитория:  python tests/scenario_rental_10r.py
-Артефакты: временный каталог .../scenario_rental_10r/ (bot.db, world.json,
-journal.jsonl, summary.json). Выход процесса: 0 — все проверки пройдены.
+Артефакты последнего прогона: .scenario_rental_10r_last/ (bot.db, world.json,
+journal.jsonl, summary.json). Код выхода 0 — все проверки пройдены.
 """
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -41,30 +41,32 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
-# ---------------- Параметры тестового лота ----------------
-LOT_TITLE = "Placeholder"          # название лота (по ТЗ)
-LOT_DESC = "Placeholder"           # описание лота (по ТЗ)
-PRICE_RUB = 10                     # цена тестового лота, рублей
+# ---------------- Параметры тестового лота (по ТЗ) ----------------
+LOT_TITLE = "Placeholder"          # название лота
+LOT_DESC = "Placeholder"           # описание лота
+PRICE_RUB = 10                     # цена, ₽
 DURATION_SECONDS = 120             # длительность — ровно 120 секунд
 
-# Фиктивные данные: домен example.invalid зарезервирован RFC 2606, пароли/токены
-# — вымышленные строки, в чат и журнал они попадают только как текст-заглушка.
+# Фиктивные данные: example.invalid (RFC 2606), пароли/токены — заведомо вымышленные.
 ACCOUNTS = [
-    # email, пароль (фиктивный), session-token (фиктивный), смысл кейса
-    ("placeholder-acc-1@example.invalid", "FAKE-PASS-001", "fake-st-1-session-token-ok",
-     "отзыв подтверждён"),
-    ("placeholder-acc-2@example.invalid", "FAKE-PASS-002", "fake-st-2-session-token-killed",
-     "покупатель завершил сессию владельца — отзыв НЕ подтвердить"),
-    ("placeholder-acc-3@example.invalid", "FAKE-PASS-003", "",
-     "сессии владельца не было вовсе — отзыв НЕ подтвердить"),
+    # email, пароль, mail_password, totp_secret(фикт.), session-token, кейс
+    ("placeholder-acc-1@example.invalid", "FAKE-PASS-001", "", "", "fake-st-1-ok",
+     "отзыв по токону подтверждён"),
+    ("placeholder-acc-2@example.invalid", "FAKE-PASS-002", "", "", "fake-st-2-killed",
+     "покупатель выкинул сессию владельца + сменил пароль → карантин"),
+    ("placeholder-acc-3@example.invalid", "FAKE-PASS-003", "", "", "",
+     "сессии владельца не было + вход невозможен → карантин"),
+    ("placeholder-acc-4@example.invalid", "FAKE-PASS-004", "", "FAKETOTPSECRETEXAMPLE123", "fake-st-4-killed",
+     "покупатель выкинул сессию владельца, пароль живой → спас вход-фолбэком"),
 ]
 LOTS = [
     {"id": "TEST10R-01", "buyer_id": 90001, "buyer_name": "TestBuyer-1", "chat_id": 9001},
     {"id": "TEST10R-02", "buyer_id": 90002, "buyer_name": "TestBuyer-2", "chat_id": 9002},
     {"id": "TEST10R-03", "buyer_id": 90003, "buyer_name": "TestBuyer-3", "chat_id": 9003},
+    {"id": "TEST10R-04", "buyer_id": 90004, "buyer_name": "TestBuyer-4", "chat_id": 9004},
 ]
 
-RUNDIR = Path(os.environ.get("SCEN_RUN_DIR", "")) if os.environ.get("SCEN_RUN_DIR") else None
+RUNDIR = Path(os.environ["SCEN_RUN_DIR"]) if os.environ.get("SCEN_RUN_DIR") else None
 
 
 def _apply_env(rundir: Path):
@@ -72,12 +74,14 @@ def _apply_env(rundir: Path):
     os.environ["BOT_TOKEN"] = ""
     os.environ["FUNPAY_GOLDEN_KEY"] = "dummy"
     os.environ["ACCOUNTS_FILE"] = str(rundir / "accounts.none.txt")
-    # «Placeholder» должен распознаваться как арендный лот — только в этом тестовом
-    # процессе, через стандартную переменную окружения (см. config.RENT_KEYWORDS).
-    os.environ["RENT_KEYWORDS"] = "placeholder"
+    # как в продакшене: лот «Placeholder» — секундный (боевая карта FUNPAY_TITLE_SECONDS)
+    os.environ["FUNPAY_TITLE_SECONDS"] = '{"placeholder": 120}'
+    os.environ["RENT_KEYWORDS"] = "placeholder"   # на случай, если карта пуста/переопределена
     os.environ["AUTO_DELIVERY"] = "1"
-    os.environ["SECURITY_CHECK_MINUTES"] = "0"       # почтовых проверок в тесте нет
+    os.environ["SECURITY_CHECK_MINUTES"] = "0"    # почты в тесте нет
     os.environ["FUNPAY_POLL_INTERVAL"] = "2"
+    # фолбэк-вход включён — именно его и тестируем (сетевые функции подменены)
+    os.environ["LOGIN_REVOKE_AT_END"] = "1"
 
 
 def journal(event: str, **data):
@@ -91,17 +95,17 @@ def load_world() -> dict:
     p = RUNDIR / "world.json"
     if p.exists():
         return json.loads(p.read_text(encoding="utf-8"))
-    return {"tokens": {}}
+    return {"tokens": {}, "logins": {}}
 
 
 def save_world(w: dict):
     (RUNDIR / "world.json").write_text(json.dumps(w, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-# ---------------- Заглушки внешнего мира (фиктивные каналы) ----------------
+# ---------------- Заглушки внешнего мира ----------------
 
 def make_transport():
-    """Вместо FunPay/Telegram пишет в журнал. Ничего никуда не отправляется."""
+    """Вместо FunPay/Telegram пишет в журнал (ничего не отправляется наружу)."""
     def send_funpay(chat_id, text):
         journal("chat_send", chat_id=int(chat_id or 0), text=text)
         return True
@@ -113,26 +117,42 @@ def make_transport():
 
 def install_fake_openai():
     """
-    Подменяет сетевой отзыв сессий детерминированной имитацией.
-    Мир (world.json) знает, какой session-token покупатель «убил» вместе со
-    своей и сессией владельца — тогда имитация ЧЕСТНО возвращает неуспех.
+    Детерминированная имитация двух сетевых возможностей openai_auth:
+      * revoke_all_sessions(token) — «выйти со всех устройств» сохранённым токеном;
+        если мир помечает, что покупатель убил и сессию владельца, токен мёртв → False.
+      * login_and_revoke_all(email, ...) — вход по логину/паролю + отзыв свежим токеном;
+        мир знает, жив ли пароль (покупатель мог его сменить).
     """
     import openai_auth as oa
 
     async def fake_revoke_all_sessions(session_token: str):
         w = load_world()
-        entry = w["tokens"].get(session_token)
-        if entry and entry.get("owner_killed_by_buyer"):
-            result = (False, "session-token недействителен (accessToken не выдаётся) — "
-                             "отзыв сессий подтвердить нельзя (имитация: покупатель завершил "
-                             "все сессии, включая сессию владельца)")
+        entry = w["tokens"].get(session_token, {})
+        if entry.get("owner_killed_by_buyer"):
+            res = (False, "session-token недействителен (accessToken не выдаётся) — отзыв "
+                          "подтвердить нельзя (имитация: покупатель завершил все сессии, "
+                          "собственную сохранил)")
         else:
-            result = (True, "POST https://imitation.local/logout/all -> 200; "
-                            "проверка /api/auth/session: accessToken не выдаётся (имитация)")
-        journal("revoke_call", token=session_token, ok=result[0], detail=result[1])
-        return result
+            res = (True, "POST https://imitation.local/logout/all -> 200; проверка: "
+                         "accessToken не выдаётся (имитация)")
+        journal("revoke_call", token=session_token, ok=res[0], detail=res[1])
+        return res
+
+    async def fake_login_and_revoke_all(email_addr, password, totp_secret="", get_email_code=None):
+        w = load_world()
+        entry = w["logins"].get(email_addr, {})
+        if entry.get("ok"):
+            res = (True, f"вход по логину/паролю {'+TOTP ' if totp_secret else ''}(имитация) → "
+                         f"свежий token; logout all → все сессии закрыты, включая сохранённую "
+                         f"покупателем")
+        else:
+            res = (False, f"вход не выполнен: HTTP 401 bad_credentials (имитация: покупатель "
+                          f"сменил пароль, восстановление доступа не автоматизировано)")
+        journal("login_revoke_call", email=email_addr, ok=res[0], detail=res[1])
+        return res
 
     oa.revoke_all_sessions = fake_revoke_all_sessions
+    oa.login_and_revoke_all = fake_login_and_revoke_all
 
 
 def build_engine():
@@ -141,74 +161,65 @@ def build_engine():
     return em.RentalEngine(notify_admin, send_funpay, resolve_chat=lambda name: 0)
 
 
-# ---------------- Фазы (дочерние процессы = перезапуски бота) ----------------
+# ---------------- Фазы (каждая — отдельный процесс = перезапуск бота) ----------------
 
 def phase_pay():
-    """
-    Фаза P: имитация оплаты трёх тестовых заказов по 10 ₽ и боевая выдача через
-    engine.on_new_order(force=True) (тот же путь, что у реального заказа FunPay).
-    Затем длительность подгоняется ровно к 120 с (лот «Placeholder» не содержит
-    часов, поэтому точное значение задаёт тест, а не парсер названий).
-    Процесс завершается — состояние остаётся только в файле bot.db.
-    """
+    """Имитация оплаты четырёх заказов по 10 ₽ и БОЕВАЯ выдача: тот же путь
+    engine.on_new_order, что и у реального заказа FunPay (AUTO_DELIVERY, очередь,
+    доставка в чат, уведомления). Длительность берётся из боевой секундной карты."""
     _apply_env(RUNDIR)
     import db
     db.init_db()
-    for email, password, token, purpose in ACCOUNTS:
-        db.add_account(email, password, mail_password="", imap_host="", session_token=token,
-                       mode="password", note=f"ТЕСТ 10₽/120с · {purpose}")
-    save_world({"tokens": {t: {"owner_killed_by_buyer": False}
-                           for _, _, t, _ in ACCOUNTS if t}})
+    for email, password, mail_password, totp_secret, token, purpose in ACCOUNTS:
+        db.add_account(email, password, mail_password=mail_password, imap_host="",
+                       session_token=token, mode="password",
+                       note=f"ТЕСТ 10₽/120с · {purpose}", totp_secret=totp_secret)
+    w = {"tokens": {a[4]: {"owner_killed_by_buyer": False} for a in ACCOUNTS if a[4]},
+         # «пароль живой» только у acc-4 (там вход-фолбэк обязан спасти)
+         "logins": {a[0]: {"ok": "пароль живой" in a[5]} for a in ACCOUNTS}}
+    save_world(w)
     eng = build_engine()
-    for lot, (email, *_rest) in zip(LOTS, ACCOUNTS):
+    for lot, acc in zip(LOTS, ACCOUNTS):
         order = {"id": lot["id"], "description": LOT_TITLE, "subcategory": LOT_DESC,
                  "price": PRICE_RUB, "buyer_id": lot["buyer_id"], "buyer_name": lot["buyer_name"],
                  "amount": 1, "chat_id": lot["chat_id"], "status": "paid (имитация)"}
         journal("payment_simulated", order_id=lot["id"], price_rub=PRICE_RUB,
                 title=LOT_TITLE, description=LOT_DESC, buyer=lot["buyer_name"])
-        result = eng.on_new_order(order, force=True)
+        result = eng.on_new_order(order)  # БОЕВОЙ автопуть (без force)
         rental = db.rental_by_order(lot["id"])
-        # Ровно 120 секунд: стартовое время берём из созданной аренды.
-        exact_end = rental["started_at"] + DURATION_SECONDS
-        with db.db() as c:
-            c.execute("UPDATE rentals SET ends_at=? WHERE id=?", (exact_end, rental["id"]))
-        rental = db.rental_by_order(lot["id"])
-        journal("delivered", order_id=lot["id"], engine_result=result, account=email,
-                started_at=rental["started_at"], ends_at=rental["ends_at"],
-                duration=rental["ends_at"] - rental["started_at"])
+        journal("delivered", order_id=lot["id"], engine_result=result, account=acc[0],
+                started_at=rental["started_at"] if rental else None,
+                ends_at=rental["ends_at"] if rental else None,
+                duration=(rental["ends_at"] - rental["started_at"]) if rental else None)
     print("PAY_OK")
 
 
 def phase_resume():
-    """
-    Фаза R: новый процесс («перезапуск бота» сразу после оплаты). Убеждаемся,
-    что активные аренды читается только из базы, и симулируем атакующее действие
-    покупателя TEST10R-02: завершение всех сессий, включая сессию владельца.
-    """
+    """Перезапуск бота сразу после оплаты: состояние только в БД. Симулируем атаки:
+    покупатели TEST10R-02 и TEST10R-04 завершают все сессии (в т.ч. сессию владельца);
+    TEST10R-02 дополнительно меняет пароль (вход-фолбэк не спасёт)."""
     _apply_env(RUNDIR)
     import db
     db.init_db()
     active = db.all_active_rentals()
-    journal("restart_snapshot", pid_active=[(r["funpay_order_id"], round(r["ends_at"], 3))
-                                            for r in active], active_count=len(active))
+    journal("restart_snapshot", active=[(r["funpay_order_id"], round(r["ends_at"], 3))
+                                        for r in active], active_count=len(active))
     w = load_world()
-    if "fake-st-2-session-token-killed" in w["tokens"]:
-        w["tokens"]["fake-st-2-session-token-killed"]["owner_killed_by_buyer"] = True
+    for t in ("fake-st-2-killed", "fake-st-4-killed"):
+        w["tokens"].setdefault(t, {})["owner_killed_by_buyer"] = True
+    w["logins"]["placeholder-acc-2@example.invalid"]["ok"] = False  # пароль сменён покупателем
     save_world(w)
-    journal("simulated_attack", order_id="TEST10R-02",
-            action="покупатель завершил ВСЕ сессии аккаунта, включая сессию владельца; "
-                   "собственную сессию сохранил (фиктивная имитация)")
-    # «нет сессии владельца» для acc-3 смоделировано самим отсутствием токена в базе.
+    journal("simulated_attack",
+            orders=["TEST10R-02", "TEST10R-04"],
+            action="покупатели завершили ВСЕ сессии, включая сессию владельца, сохранив свою; "
+                   "TEST10R-02 сменил пароль (фиктивная имитация)")
     print(f"RESUME_OK active={len(active)}")
 
 
 def phase_run(max_seconds: float):
-    """
-    Фаза T: новый процесс. Боевой таймер engine.tick() (тот же метод, что у
-    asyncio-цикла bot.py) каждые 2 секунды, пока живы аренды или не исчерпан
-    бюджет процесса. Завершение процесса = перезапуск; при следующем старте
-    таймер продолжает отсчёт по ends_at из базы.
-    """
+    """Новый процесс = перезапуск: боевой таймер engine.tick() каждые 2 секунды,
+    пока живы аренды или не исчерпан бюджет процесса. Завершение процесса — снова
+    перезапуск; отсчёт продолжается по ends_at из базы."""
     _apply_env(RUNDIR)
     import db
     db.init_db()
@@ -226,141 +237,6 @@ def phase_run(max_seconds: float):
         time.sleep(2)
     print(f"RUN_DONE active={active}")
 
-
-def phase_verify():
-    """
-    Фаза V: ещё один свежий процесс — проверки состояния ПОСЛЕ перезапусков,
-    фиксация рисков повторной выдачи и демонстрация карантина штатными
-    средствами (accounts.enabled).
-    """
-    _apply_env(RUNDIR)
-    import db
-    import engine as em
-    db.init_db()
-    checks = []
-
-    def check(name, cond, details=""):
-        checks.append({"name": name, "ok": bool(cond), "details": str(details)[:400]})
-        journal("check", name=name, ok=bool(cond), details=str(details)[:400])
-
-    send_funpay, notify_admin = make_transport()
-    eng = em.RentalEngine(notify_admin, send_funpay, resolve_chat=lambda name: 0)
-
-    # --- 1. Состояние аренд после окончания срока и серии перезапусков ---
-    rows = {lot["id"]: db.rental_by_order(lot["id"]) for lot in LOTS}
-    for oid, r in rows.items():
-        check(f"{oid}: длительность ровно 120 с",
-              abs((r["ends_at"] - r["started_at"]) - DURATION_SECONDS) < 1e-6,
-              r["ends_at"] - r["started_at"])
-        check(f"{oid}: завершена по таймеру (expired)", r["active"] == 0 and r["ended_reason"] == "expired",
-              f"active={r['active']} reason={r['ended_reason']}")
-
-    check("TEST10R-01: отзыв подтверждён (kicked=1 kick_ok=1)",
-          rows["TEST10R-01"]["kicked"] == 1 and rows["TEST10R-01"]["kick_ok"] == 1)
-    check("TEST10R-02: отзыв НЕ подтверждён (kicked=1 kick_ok=0)",
-          rows["TEST10R-02"]["kicked"] == 1 and rows["TEST10R-02"]["kick_ok"] == 0)
-    check("TEST10R-03: отзыва не было (kicked=0 kick_ok=0) — сессии владельца не существовало",
-          rows["TEST10R-03"]["kicked"] == 0 and rows["TEST10R-03"]["kick_ok"] == 0)
-    check("TEST10R-02/03: предупреждение покупателю о ручном закрытии доступа",
-          rows["TEST10R-02"]["warned"] == 1 and rows["TEST10R-03"]["warned"] == 1)
-
-    # --- 2. Очистка токена: только при подтверждённом отзыве токен сбрасывается ---
-    acc1 = db.account_by_email(ACCOUNTS[0][0])
-    acc2 = db.account_by_email(ACCOUNTS[1][0])
-    check("TEST10R-01: недействительный session-token стёр из базы", acc1["session_token"] == "",
-          repr(acc1["session_token"]))
-    check("TEST10R-02: stale-токен формально остался в базе (текущее поведение)",
-          acc2["session_token"] == ACCOUNTS[1][2], repr(acc2["session_token"]))
-
-    # --- 3. Уведомления (из журнала) ---
-    chat, admin = _load_journal_messages()
-    m1 = _chat_for(chat, LOTS[0]["chat_id"], "окончена")
-    m2 = _chat_for(chat, LOTS[1]["chat_id"], "окончена")
-    m3 = _chat_for(chat, LOTS[2]["chat_id"], "окончена")
-    check("TEST10R-01: покупателю — «аренда окончена, доступ отозван»",
-          m1 and "Доступ отозван" in m1, (m1 or "")[:160])
-    check("TEST10R-02: покупателю — окончание + «отзыв не сработал, закроем вручную»",
-          m2 and "не сработал" in m2, (m2 or "")[:160])
-    check("TEST10R-03: покупателю — окончание + «отзыв не сработал, закроем вручную»",
-          m3 and "не сработал" in m3, (m3 or "")[:160])
-    check("TEST10R-01: админу — «Отзыв сессий: ✅ успешно»",
-          any("TEST10R-01" in m and "✅ успешно" in m for m in admin))
-    check("TEST10R-02: админу — тревога «⚠️ НЕ выполнен» (нельзя считать доступ закрытым)",
-          any("TEST10R-02" in m and "НЕ выполнен" in m for m in admin))
-    check("TEST10R-03: админу — тревога «⚠️ НЕ выполнен»",
-          any("TEST10R-03" in m and "НЕ выполнен" in m for m in admin))
-    warns = [m for (cid, m) in chat if "осталось" in m]
-    check("Предупреждение об окончании отправлено по каждому лоту", len(warns) >= 3, len(warns))
-
-    # --- 4. Фиксация риска: повторная выдача без подтверждения отзыва ---
-    # Временно «гасим» acc-1 (он подтверждён и всегда первый в очереди), чтобы
-    # free_account() добрался до спорных аккаунтов TEST10R-02/03 и мы увидели,
-    # отдаёт ли их текущая логика следующему покупателю.
-    probe_notes = {}
-    db.update_account(ACCOUNTS[0][0], enabled=0)
-    for n, (lot_id, suspect) in enumerate([("TEST10R-05", ACCOUNTS[1][0]),
-                                           ("TEST10R-06", ACCOUNTS[2][0])]):
-        if lot_id == "TEST10R-06":
-            # чтобы free_account() добрался и до acc-3, acc-2 «гасим» на время пробы
-            db.update_account(ACCOUNTS[1][0], enabled=0)
-        order = {"id": lot_id, "description": LOT_TITLE, "subcategory": LOT_DESC,
-                 "price": PRICE_RUB, "buyer_id": 90100 + n, "buyer_name": f"Probe-{n + 1}",
-                 "amount": 1, "chat_id": 9100 + n, "status": "paid (имитация)"}
-        journal("payment_simulated", order_id=lot_id, price_rub=PRICE_RUB,
-                title=LOT_TITLE, description=LOT_DESC, probe=True)
-        eng.on_new_order(order, force=True)
-        r = db.rental_by_order(lot_id)
-        got = db.account_by_id(r["account_id"])["email"] if r else "—"
-        probe_notes[lot_id] = got
-        journal("reprovision_probe", order_id=lot_id, account=got, suspect=suspect,
-                note="проверка: выдаётся ли аккаунт с неподтверждённым отзывом (текущая логика)")
-        if r:
-            db.finish_rental(r["id"], kicked=False, kick_ok=False, reason="probe-cleanup")
-    db.update_account(ACCOUNTS[0][0], enabled=1)
-    db.update_account(ACCOUNTS[1][0], enabled=1)
-    risky = [oid for oid, acc in probe_notes.items()
-             if acc in (ACCOUNTS[1][0], ACCOUNTS[2][0])]
-    check("ЗАФИКСИРОВАНО: аккаунты с неподтверждённым отзывом снова выдаются (риск есть)",
-          len(risky) == 2, probe_notes)
-
-    # --- 5. Демонстрация карантина штатными примитивами (без правки логики) ---
-    db.update_account(ACCOUNTS[1][0], enabled=0,
-                      note="КАРАНТИН: предыдущий доступ не подтверждён как прекращённый")
-    db.update_account(ACCOUNTS[2][0], enabled=0,
-                      note="КАРАНТИН: предыдущий доступ не подтверждён как прекращённый")
-    free = db.free_account()
-    check("КАРАНТИН: выключенные аккаунты не попадают в выдачу",
-          free and free["email"] not in (ACCOUNTS[1][0], ACCOUNTS[2][0]),
-          free["email"] if free else None)
-    # Все три аккаунта в карантине — следующий тестовый заказ не должен быть выдан,
-    # а обязан встать в очередь.
-    for oid in ("TEST10R-04", "TEST10R-05", "TEST10R-06"):
-        r = db.rental_by_order(oid)
-        if r and r["active"]:
-            db.finish_rental(r["id"], False, False, "probe-cleanup")
-    db.update_account(ACCOUNTS[0][0], enabled=0, note="КАРАНТИН до ручной проверки (демо)")
-    order = {"id": "TEST10R-07", "description": LOT_TITLE, "subcategory": LOT_DESC,
-             "price": PRICE_RUB, "buyer_id": 90110, "buyer_name": "Probe-4", "amount": 1,
-             "chat_id": 9110, "status": "paid (имитация)"}
-    res = eng.on_new_order(order, force=True)
-    check("КАРАНТИН: при отсутствии подтверждённых аккаунтов заказ НЕ выдаётся, а встаёт в очередь",
-          res == "нет свободных аккаунтов" and db.pending_count() >= 1,
-          f"result={res} pending={db.pending_count()}")
-    db.remove_pending_order("TEST10R-07")
-
-    ok = sum(1 for c in checks if c["ok"])
-    summary = {"checks_total": len(checks), "checks_ok": ok, "checks": checks,
-               "reprovision_probe": probe_notes}
-    (RUNDIR / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1),
-                                         encoding="utf-8")
-    print(f"VERIFY_OK {ok}/{len(checks)}")
-    for c in checks:
-        print(("ok  - " if c["ok"] else "FAIL- ") + c["name"] + (f" :: {c['details']}" if not c["ok"] else ""))
-    if ok != len(checks):
-        sys.exit(1)
-
-
-# ---------------- Вспомогательное чтение журнала ----------------
 
 def _load_journal_messages():
     chat, admin = [], []
@@ -386,7 +262,134 @@ def _chat_for(chat, chat_id, needle):
     return ""
 
 
-# ---------------- Оркестратор (родительский процесс) ----------------
+def phase_verify():
+    """Свежий процесс: проверки боевого состояния после перезапусков и реакции на
+    незавершённый доступ (карантин, /revoke, /release, повторная выдача)."""
+    _apply_env(RUNDIR)
+    import db
+    install_fake_openai()
+    eng = build_engine()
+    db.init_db()
+    checks = []
+
+    def check(name, cond, details=""):
+        checks.append({"name": name, "ok": bool(cond), "details": str(details)[:400]})
+        journal("check", name=name, ok=bool(cond), details=str(details)[:400])
+
+    rows = {lot["id"]: db.rental_by_order(lot["id"]) for lot in LOTS}
+    accs = {a[0]: db.account_by_email(a[0]) for a in ACCOUNTS}
+
+    # --- 1. Лот: боевая выдача, ровно 120 с, завершение по таймеру ---
+    for oid, r in rows.items():
+        check(f"{oid}: завершена по таймеру (expired)",
+              r and r["active"] == 0 and r["ended_reason"] == "expired",
+              f"active={r and r['active']} reason={r and r['ended_reason']}")
+        check(f"{oid}: длительность ровно 120 с",
+              r and abs((r["ends_at"] - r["started_at"]) - DURATION_SECONDS) < 0.5,
+              r and r["ends_at"] - r["started_at"])
+
+    chat, admin = _load_journal_messages()
+    d1 = _chat_for(chat, 9001, "оплачен")
+    check("TEST10R-01: выдача реальным кодом, длительность показана «2 мин»",
+          d1 and "2 мин" in d1 and "placeholder-acc-1@example.invalid" in d1, (d1 or "")[:120])
+
+    # --- 2. Отзыв: три способа подтверждения доступа ---
+    r1, r2 = rows["TEST10R-01"], rows["TEST10R-02"]
+    r3, r4 = rows["TEST10R-03"], rows["TEST10R-04"]
+    check("TEST10R-01: отзыв по session-token подтверждён (kicked=1, kick_ok=1)",
+          r1["kicked"] == 1 and r1["kick_ok"] == 1)
+    check("TEST10R-02: покупатель выкинул сессию владельца → отзыв НЕ подтверждён (kick_ok=0)",
+          r2["kicked"] == 1 and r2["kick_ok"] == 0)
+    check("TEST10R-03: сессии владельца не было → НЕ подтверждён (kicked=0, kick_ok=0)",
+          r3["kicked"] == 0 and r3["kick_ok"] == 0)
+    check("TEST10R-04: вход-фолбэк спас: бот вошёл по паролю и закрыл все сессии",
+          r4["kicked"] == 1 and r4["kick_ok"] == 1)
+
+    # --- 3. Карантин: автоматический, только при неподтверждённом доступе ---
+    check("TEST10R-02: аккаунт автоматически в карантине",
+          accs["placeholder-acc-2@example.invalid"]["quarantined"] == 1,
+          accs["placeholder-acc-2@example.invalid"]["quarantine_reason"])
+    check("TEST10R-03: аккаунт автоматически в карантине",
+          accs["placeholder-acc-3@example.invalid"]["quarantined"] == 1)
+    check("TEST10R-01: подтверждённый отзыв — карантина нет",
+          accs["placeholder-acc-1@example.invalid"]["quarantined"] == 0)
+    check("TEST10R-04: отзыв входом — карантина нет",
+          accs["placeholder-acc-4@example.invalid"]["quarantined"] == 0)
+    check("TEST10R-04: мёртвые токены стёрты из базы (01 и 04)",
+          accs["placeholder-acc-1@example.invalid"]["session_token"] == "" and
+          accs["placeholder-acc-4@example.invalid"]["session_token"] == "")
+
+    # --- 4. Уведомления ---
+    m2 = _chat_for(chat, 9002, "окончена")
+    m3 = _chat_for(chat, 9003, "окончена")
+    m4 = _chat_for(chat, 9004, "окончена")
+    check("TEST10R-02: покупателю — окончание + «отзыв не сработал»", "не сработал" in m2, m2[:120])
+    check("TEST10R-03: покупателю — окончание + «отзыв не сработал»", "не сработал" in m3, m3[:120])
+    check("TEST10R-04: покупателю — «доступ отозван» (подтверждено входом)",
+          "Доступ отозван" in m4, m4[:120])
+    check("TEST10R-02: админу — тревога + карантин + подсказка /revoke",
+          any("TEST10R-02" in m and "КАРАНТИНЕ" in m and "/revoke" in m for m in admin))
+    check("TEST10R-03: админу — тревога + карантин",
+          any("TEST10R-03" in m and "КАРАНТИНЕ" in m for m in admin))
+    check("TEST10R-04: админу — отзыв через login+revoke",
+          any("TEST10R-04" in m and "login+revoke" in m and "✅" in m for m in admin))
+    warns = [m for (cid, m) in chat if "До конца аренды" in m]
+    check("Предупреждения об окончании (боевое окно для короткого лота) — по всем 4",
+          len(warns) == 4, len(warns))
+
+    # --- 5. ПОВТОРНАЯ ВЫДАЧА: карантированные аккаунты блокируются реальной логикой ---
+    # Гасим подтверждённые acc-1 и acc-4 (выключением) — в пуле только спорные acc-2/acc-3.
+    db.update_account("placeholder-acc-1@example.invalid", enabled=0)
+    db.update_account("placeholder-acc-4@example.invalid", enabled=0)
+    order = {"id": "TEST10R-05", "description": LOT_TITLE, "subcategory": LOT_DESC,
+             "price": PRICE_RUB, "buyer_id": 90105, "buyer_name": "NextBuyer", "amount": 1,
+             "chat_id": 9105, "status": "paid (имитация)"}
+    journal("payment_simulated", order_id="TEST10R-05", price_rub=PRICE_RUB, title=LOT_TITLE,
+            description=LOT_DESC, probe=True)
+    res = eng.on_new_order(order)
+    r5 = db.rental_by_order("TEST10R-05")
+    check("ФИКС: карантированные acc-2/acc-3 НЕ выдаются — заказ встает в очередь",
+          res == "нет свободных аккаунтов" and r5 is None and db.pending_count() >= 1,
+          f"result={res} pending={db.pending_count()}")
+    db.remove_pending_order("TEST10R-05")
+
+    # acc-4 возвращаем (acc-1 держим выключенным): заказ должен получить именно
+    # ИСПРАВЛЕННЫЙ вход-фолбэком аккаунт — доказательство, что карантин не вечен.
+    db.update_account("placeholder-acc-4@example.invalid", enabled=1)
+    order = dict(order, id="TEST10R-06", buyer_id=90106, buyer_name="NextBuyer-2", chat_id=9106)
+    res = eng.on_new_order(order)
+    r6 = db.rental_by_order("TEST10R-06")
+    got = db.account_by_id(r6["account_id"])["email"] if r6 else None
+    check("Аккаунт после успешного вход-фолбэка снова в обороте (выдан TEST10R-06)",
+          got == "placeholder-acc-4@example.invalid", got)
+    if r6:
+        db.finish_rental(r6["id"], False, False, "probe-cleanup")
+
+    # --- 6. Ручные инструменты админа: /revoke (вход по паролю) и /release ---
+    w = load_world()
+    w["logins"]["placeholder-acc-2@example.invalid"]["ok"] = True  # админ восстановил пароль
+    save_world(w)
+    msg = eng.admin_revoke("placeholder-acc-2@example.invalid")
+    acc2 = db.account_by_email("placeholder-acc-2@example.invalid")
+    check("/revoke: бот вошёл, отозвал сессии и сам снял карантин",
+          "✅" in msg and acc2["quarantined"] == 0 and acc2["session_token"] == "", msg[:160])
+    msg = eng.admin_release("placeholder-acc-3@example.invalid")
+    acc3 = db.account_by_email("placeholder-acc-3@example.invalid")
+    check("/release: карантин снят вручную", "🔓" in msg and acc3["quarantined"] == 0, msg[:160])
+
+    ok = sum(1 for c in checks if c["ok"])
+    summary = {"checks_total": len(checks), "checks_ok": ok, "checks": checks}
+    (RUNDIR / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1),
+                                         encoding="utf-8")
+    print(f"VERIFY_OK {ok}/{len(checks)}")
+    for c in checks:
+        print(("ok  - " if c["ok"] else "FAIL- ") + c["name"] +
+              (f" :: {c['details']}" if not c["ok"] else ""))
+    if ok != len(checks):
+        sys.exit(1)
+
+
+# ---------------- Оркестратор ----------------
 
 def run_all() -> int:
     rundir = Path(tempfile.mkdtemp(prefix="scenario_rental_10r."))
@@ -397,18 +400,15 @@ def run_all() -> int:
         t0 = time.time()
         p = subprocess.run([sys.executable, str(HERE / "scenario_rental_10r.py"), "--phase", phase, *args],
                            env=env, capture_output=True, text=True, timeout=300)
-        out = (p.stdout or "").strip()
-        print(f"[{phase}] {out.splitlines()[-1] if out else ''} за {time.time() - t0:.1f} c"
-              + (f"\nSTDERR: {p.stderr[-500:]}" if p.returncode else ""))
+        out = (p.stdout or "").strip().splitlines()
+        print(f"[{phase}] {out[-1] if out else ''} за {time.time() - t0:.1f} c"
+              + (f"\nSTDERR: {p.stderr[-700:]}" if p.returncode else ""))
         return p
 
     t0 = time.time()
     if child("pay").returncode:
         return 1
-    # Перезапуск №1 — сразу после оплаты (состояние только в базе).
     child("resume")
-    # Перезапуски №2..N — уже ВО ВРЕМЯ активной аренды: таймер продолжает отсчёт
-    # по ends_at из базы, а не по памяти убитого процесса.
     remaining = None
     for _ in range(5):
         p = child("run", "40")
@@ -419,18 +419,16 @@ def run_all() -> int:
             break
     p = child("verify")
     total = time.time() - t0
-    # Переносим артефакты рядом с репозиторием, чтобы их было видно после теста.
     keep = REPO / ".scenario_rental_10r_last"
-    if keep.exists():
-        for f in keep.iterdir():
+    keep.mkdir(exist_ok=True)
+    for f in keep.iterdir():
+        if f.is_file():
             f.unlink()
-    else:
-        keep.mkdir()
     for name in ("bot.db", "world.json", "journal.jsonl", "summary.json"):
         src = rundir / name
         if src.exists():
             (keep / name).write_bytes(src.read_bytes())
-    print(f"\nОбщее время сценария: {total:.1f} c (ожидание ≈ {DURATION_SECONDS} с таймера + перезапуски)")
+    print(f"\nОбщее время сценария: {total:.1f} c (таймер лота — {DURATION_SECONDS} с реального времени)")
     print("Артефакты:", keep)
     return p.returncode
 

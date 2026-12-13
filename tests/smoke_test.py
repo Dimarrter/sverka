@@ -8,6 +8,8 @@ import time
 
 TMP = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(TMP, "test.db")
+# смоук-тест полностью офлайн: фолбэк «вход под конец аренды» не должен лезть в сеть
+os.environ["LOGIN_REVOKE_AT_END"] = "0"
 os.environ["BOT_TOKEN"] = ""
 os.environ["FUNPAY_GOLDEN_KEY"] = "dummy"
 os.environ["ACCOUNTS_FILE"] = os.path.join(TMP, "accounts.txt")
