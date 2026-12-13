@@ -57,7 +57,7 @@ def _make_connector(proxy: str | None = None):
     scheme = url.split("://", 1)[0].lower() + "://"
     if scheme not in PROXY_SCHEMES:
         raise ProxyConfigError(
-            f"OPENAI_PROXY: схема {scheme}:// не поддерживается, ожидаем одну из "
+            f"OPENAI_PROXY: схема {scheme} не поддерживается, ожидаем одну из "
             f"{', '.join(PROXY_SCHEMES)}")
     if "://" not in url or not url.split("://", 1)[1]:
         raise ProxyConfigError("OPENAI_PROXY: пустой адрес прокси")
@@ -194,7 +194,12 @@ def _html_diagnosis(body: bytes, headers=None, status: int | None = None) -> tup
     """Описывает маркеры страницы без вывода её содержимого."""
     text = (body or b"").decode("utf-8", "replace").lower()
     found = [name for name, marks in _HTML_MARKERS if any(m in text for m in marks)]
-    title = bool(_title_of(body))
+    title = _title_of(body)
+    if status is not None and 400 <= status < 600 and "edge/cloudflare" not in found:
+        if any(k.lower() == "server" and v.strip().lower() == "cloudflare"
+               for k, v in (headers or {}).items()):
+            found.append("edge/cloudflare")
+            return "Ответ через Cloudflare, источник ошибки не установлен", found
     if not text.strip() and not found:
         return "пустое тело ответа", found
     if "edge/cloudflare" in found:
@@ -203,7 +208,9 @@ def _html_diagnosis(body: bytes, headers=None, status: int | None = None) -> tup
         reason = "страница с маркерами, связанными с edge-защитой (Cloudflare)"
         if code:
             reason += f", код {code}"
-        if title:
+        if title in ("Доступ запрещён", "Доступ запрещен"):
+            reason += ", Доступ запрещён"
+        elif title:
             reason += ", заголовок страницы присутствует"
         return reason, found
     if "region" in found:
@@ -551,7 +558,7 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
     try:
         connector = _make_connector()
     except ProxyConfigError as e:
-        return False, f"конфиг прокси: {e}"
+        return False, f"конфиг прокси: {e}. {LOGOUT_GUIDE}"
     timeout = aiohttp.ClientTimeout(total=max(5, int(OPENAI_TIMEOUT or 25)))
     tried = []
     try:
@@ -592,7 +599,7 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
             return False, (f"ни один logout-эндпоинт не дал подтверждаемого результата: "
                            f"{detail}. Состояние сессии: {why}. " + LOGOUT_GUIDE)
     except ProxyConfigError as e:
-        return False, f"конфиг прокси: {e}"
+        return False, f"конфиг прокси: {e}. {LOGOUT_GUIDE}"
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
         return False, f"сеть при отзыве: {type(e).__name__} ({_network_label()})"
 
@@ -959,6 +966,8 @@ async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
         if screen == "password":
             email_pw_url = cur
             break
+        if status == 200 and step_name == "authorize→log-in":
+            return "", INTERACTIVE_LOGIN_REQUIRED + " " + LOGOUT_GUIDE
         return "", _missing_oauth(step_name, meta)
 
     if not email_pw_url:
@@ -1123,7 +1132,7 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
     try:
         connector = _make_connector()
     except ProxyConfigError as e:
-        return "", f"конфиг прокси: {e}"
+        return "", f"конфиг прокси: {e}. Требуется интерактивный вход."
     timeout = aiohttp.ClientTimeout(total=max(5, int(OPENAI_TIMEOUT or 25)))
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout,
@@ -1131,7 +1140,7 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
                                          cookies=None) as s:
             return await _login_chain(s, email_addr, password, totp_secret, get_email_code)
     except ProxyConfigError as e:
-        return "", f"конфиг прокси: {e}"
+        return "", f"конфиг прокси: {e}. Требуется интерактивный вход."
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
         return "", f"сеть: {type(e).__name__} ({_network_label()})"
 
@@ -1286,7 +1295,9 @@ def expired_manual_text(order_id: str) -> str:
     )
 
 
-def refund_text(order_id: str) -> str:
+def refund_text(order_id: str, confirmed: bool = False) -> str:
+    if not confirmed:
+        return f"По заказу #{order_id} оформлен возврат. Аренда прекращена. Закрытие доступа пока не подтверждено."
     return (f"По заказу #{order_id} оформлен возврат. Аренда прекращена, доступ к аккаунту отозван.")
 
 
@@ -1312,5 +1323,5 @@ def help_text(order_id: str, ends_str: str) -> str:
         f"помощь — эта справка.\n"
         f"Вход в ChatGPT: chatgpt.com → Log in → логин и пароль из сообщения о выдаче.\n"
         f"Вход в Codex: chatgpt.com/codex или codex login → «Sign in with ChatGPT».\n"
-        f"После окончания аренды все сессии аккаунта закрываются автоматически."
+        f"После окончания аренды использование аккаунта запрещено."
     )

@@ -54,6 +54,11 @@ def make_app(state):
         raise web.HTTPFound(location=state["base"] + "/authorize?ticket=T1")
 
     async def authorize(request):
+        if state.get("interactive"):
+            raise web.HTTPFound(location=state["base"] + "/log-in")
+        return await login_page(request)
+
+    async def login_page(request):
         return web.Response(text="<html>login screen</html>", content_type="text/html")
 
     app.router.add_get("/cdn-cgi/trace", trace)
@@ -61,6 +66,7 @@ def make_app(state):
     app.router.add_post("/api/auth/signin/openai", signin)
     app.router.add_get("/oauth/authorize", oauth)
     app.router.add_get("/authorize", authorize)
+    app.router.add_get("/log-in", login_page)
     return app
 
 
@@ -259,3 +265,12 @@ def test_probe_reports_blocked_path():
     assert "ip=203.0.113.7" in report                   # trace показывает, с каким IP мы пришли
     assert "страна выхода: ✅ LT" in report              # и из какой страны (важнее IP)
     assert "OPENAI_PROXY" in report
+
+
+def test_login_html_requires_manual_logout(monkeypatch):
+    monkeypatch.setattr(oa, "OPENAI_PROXY", None)
+    state = new_state(interactive=True)
+    ok, detail = with_server(state, lambda _: oa.login_and_revoke_all("test@example.invalid", "dummy"))
+    assert not ok
+    assert "интерактивный вход" in detail and "Log out all" in detail
+    assert "ticket/callback" not in detail and "dummy" not in detail

@@ -1,6 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
+set PYTHONUTF8=1
 cd /d "%~dp0"
 title FastGoMarket bot
 
@@ -44,7 +45,7 @@ if not exist "venv\Scripts\python.exe" (
 set "VPY=venv\Scripts\python.exe"
 
 rem --- зависимости ---
-"%VPY%" -c "import aiogram, aiohttp, dotenv, FunPayAPI" >nul 2>nul
+"%VPY%" -c "import aiogram, aiohttp, dotenv, FunPayAPI, aiohttp_socks, bs4, socks" >nul 2>nul
 if errorlevel 1 (
     echo [2/4] Устанавливаю зависимости из requirements.txt...
     "%VPY%" -m pip install --disable-pip-version-check -q -r requirements.txt
@@ -70,9 +71,8 @@ if errorlevel 1 (
 
 rem --- проверка пути до OpenAI (прокси/страна выхода): start.bat proxy ---
 if /i "%~1"=="proxy" (
-    call :ensure_venv || exit /b 1
     "%VPY%" proxy_check.py
-    exit /b %errorlevel%
+    goto :finish
 )
 
 rem --- смоук-тесты: start.bat test ---
@@ -80,8 +80,7 @@ if /i "%~1"=="test" (
     echo.
     echo === Смоук-тесты ===
     "%VPY%" tests\smoke_test.py
-    pause
-    exit /b 0
+    goto :finish
 )
 
 echo.
@@ -91,6 +90,9 @@ echo.
 if errorlevel 1 goto :err
 pause
 exit /b 0
+
+:finish
+exit /b %errorlevel%
 
 :err
 echo.

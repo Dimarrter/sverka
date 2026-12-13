@@ -244,7 +244,7 @@ async def screen(page, user, admin):
                 f"Активных аренд: {s['active']}\nВсего аренд: {s['total']} · часов: {s['hours']:g}\n"
                 f"Кодов выдано: {s['codes']} (2FA: {s['codes_totp']} · из письма: {s['codes_email']})\n"
                 f"Отзывов сессий: ✅ {s['kicked_ok']} · ⚠️ вручную {s['kick_fail']}"
-                f"\n🚫 В карантине: {s.get('quarantined', 0)} (/release email — снять, /revoke email — отозвать входом)")
+                f"\n🚫 В карантине: {s.get('quarantined', 0)} (/release email — снять, /revoke email — попытаться завершить сессии)")
         rows = [[button("Обновить", "stats")]]
     elif page == "openai" and admin:
         text = escape(await openai_report())
@@ -446,21 +446,19 @@ async def cmd_rotate(m: Message, command: CommandObject):
         return
     args = (command.args or "").split(None, 1)
     if len(args) != 2:
-        await m.answer("Формат: /rotate email новый_пароль — обновить пароль аккаунта и снова "
-                       "включить его в выдачу. Используйте после каждой аренды, если покупатель "
-                       "мог сменить пароль.")
+        await m.answer("Формат: /rotate email новый_пароль — сохранить уже изменённый пароль. "
+                       "Карантин сохраняется до подтверждения выхода со всех устройств.")
         return
     email_addr, new_password = args[0].strip(), args[1].strip()
-    ok = db.update_account(email_addr, password=new_password, session_token="", enabled=1, note="")
-    if ok:
-        db.set_quarantine(email_addr, False)  # смена пароля выбрасывает все сессии — доступ подтверждён
+    ok = db.update_account(email_addr, password=new_password, session_token="")
     try:
         await m.delete()
     except Exception:
         pass
     if ok:
-        await m.answer(f"✅ Пароль обновлён, карантин снят, аккаунт снова в выдаче: {escape(email_addr)}.\n"
-                       f"Не забудьте также обновить session-token: /token {escape(email_addr)} <token>")
+        await m.answer(f"✅ Пароль обновлён для {escape(email_addr)}. Статус выдачи сохранён. "
+                       "Если аккаунт в карантине, сначала проверьте завершение всех сессий, "
+                       f"затем выполните /release {escape(email_addr)}.")
     else:
         await m.answer("Аккаунт не найден: " + escape(email_addr))
 
@@ -472,9 +470,7 @@ async def cmd_release(m: Message, command: CommandObject):
         return
     email_addr = (command.args or "").strip()
     if not email_addr:
-        await m.answer("Формат: /release email — снять карантин (только если вы вручную закрыли "
-                       "все сессии/сменили пароль покупателю).\n"
-                       "/revoke email — бот сам войдёт в аккаунт по логину/паролю и отзовёт все сессии.")
+        await m.answer("Формат: /release email — снять карантин после проверки выхода со всех устройств.")
         return
     result = await asyncio.to_thread(engine.admin_release, email_addr)
     await m.answer(escape(result))
@@ -487,10 +483,10 @@ async def cmd_revoke(m: Message, command: CommandObject):
         return
     email_addr = (command.args or "").strip()
     if not email_addr:
-        await m.answer("Формат: /revoke email — бот войдёт в аккаунт по логину/паролю (код 2FA "
-                       "возьмёт из TOTP-ключа или письма), закроет ВСЕ сессии и снимет карантин.")
+        await m.answer("Формат: /revoke email — попытаться завершить сессии. "
+                       "Без сохранённого токена потребуется ручной выход.")
         return
-    await m.answer("Пытаюсь войти и отозвать все сессии…")
+    await m.answer("Проверяю возможность завершения сессий…")
     result = await asyncio.to_thread(engine.admin_revoke, email_addr)
     await m.answer(escape(result))
 
@@ -629,10 +625,8 @@ async def main():
     else:
         log.info("BOT_TOKEN не задан — работаю только на FunPay (без Telegram-панели).")
         try:
-            while True:
-                await asyncio.to_thread(engine.tick)
-                await asyncio.sleep(FUNPAY_POLL_INTERVAL)
-        except (KeyboardInterrupt, asyncio.CancelledError):
+            await rental_watcher()
+        finally:
             worker.stop()
 
 

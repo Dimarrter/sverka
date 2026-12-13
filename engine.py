@@ -572,7 +572,7 @@ class RentalEngine:
         """
         Закрыть доступ покупателю. Порядок:
           1) отзыв сохранённым session-token (если он есть);
-          2) если токен мёртв/не задан и включён LOGIN_REVOKE_AT_END — бот сам
+          2) если сохранённый токен не сработал и включён LOGIN_REVOKE_AT_END — бот сам
              входит по логину/паролю (+2FA) и отзывает ВСЕ сессии свежим токеном
              (спасает, когда покупатель «выкинул» сессию владельца, не сменив пароль);
           3) ничего не подтвердилось → (False, False): engine отправит аккаунт в карантин.
@@ -591,7 +591,7 @@ class RentalEngine:
             if ok:
                 return True, True, detail, "session-token"
         else:
-            ok, detail = False, oa.session_logout_notice("")
+            return False, False, oa.session_logout_notice(""), ""
         if not LOGIN_REVOKE_AT_END:
             return False, False, detail, ""
         get_code = self._mk_email_code_cb(account)
@@ -623,7 +623,7 @@ class RentalEngine:
         buyer_notified = True
         if rental["chat_id"]:
             if reason == "refund":
-                text = oa.refund_text(oid)
+                text = oa.refund_text(oid, kick_ok)
             elif kick_ok:
                 text = oa.expired_text(oid)
             else:
@@ -646,6 +646,8 @@ class RentalEngine:
         if account and not kick_ok:
             msg += ("\n🚫 Аккаунт в карантине. Только после проверки выхода со всех "
                     "устройств подтвердите его командой /release " + escape(email_addr) + ".")
+        if kick_ok and account and (account.get("session_token") or "").strip():
+            msg += "\nСтарый токен удалён. При необходимости обновите токен."
         code_state = "не выдавался"
         if rental.get("code_sent"):
             code_state = {
@@ -654,8 +656,7 @@ class RentalEngine:
             }.get(rental.get("code_source") or "", "выдан покупателю один раз")
         msg += f"\nКод входа: {code_state}."
         if account and (account.get("totp_secret") or "").strip():
-            msg += ("\n🔐 Аккаунт защищён 2FA: повторно код не выдаётся, поэтому войти заново "
-                    "покупатель не сможет — секрет ключа хранится только у бота.")
+            msg += "\n🔐 Аккаунт защищён 2FA. Повторный код бот не выдаёт."
         self.notify_admin(msg)
         log.info("rental %s ended (%s), kick_ok=%s", oid, reason, kick_ok)
 

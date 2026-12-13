@@ -32,7 +32,7 @@ if [ ! -x venv/bin/python ]; then
 fi
 VPY=venv/bin/python
 
-if ! "$VPY" -c "import aiogram, aiohttp, dotenv, FunPayAPI" >/dev/null 2>&1; then
+if ! "$VPY" -c "import aiogram, aiohttp, dotenv, FunPayAPI, aiohttp_socks, bs4, socks" >/dev/null 2>&1; then
   echo "[2/4] Устанавливаю зависимости из requirements.txt..."
   "$VPY" -m pip install --disable-pip-version-check -q -r requirements.txt
 fi
@@ -58,7 +58,6 @@ fi
 
 # проверка пути до OpenAI (прокси + страна выхода): ./start.sh proxy
 if [ "${1:-}" = "proxy" ]; then
-  ensure_venv
   exec "$VPY" proxy_check.py
 fi
 

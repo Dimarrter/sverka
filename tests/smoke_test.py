@@ -231,7 +231,9 @@ oa.revoke_all_sessions = orig_revoke
 async def dead_session(session, token):
     return False, "empty session"
 oa._session_alive = dead_session
-ok2, detail2 = asyncio.run(oa.revoke_all_sessions("dead-token"))
+from unittest.mock import patch
+with patch.object(oa, "LOGOUT_ENDPOINTS", []), patch.object(oa, "OPENAI_PROXY", None):
+    ok2, detail2 = asyncio.run(oa.revoke_all_sessions("dead-token"))
 check("dead token not success", ok2 is False and "недействителен" in detail2)
 
 # --- cookie: голое значение и готовая строка ---
@@ -580,6 +582,15 @@ check("2fa stats", db.stats()["codes_totp"] >= 1 and db.stats()["totp_accounts"]
 check("totp texts plain", "<" not in oa.code_text_totp("X", "123456", 28)
       and "<" not in oa.delivery_text_password("X", "e@m", "p", 2, "18:00 МСК", code_mode="totp"))
 check("help mentions codex", "codex" in oa.help_text("X", "18:00 МСК").lower())
+
+# Нет токена при включённом резервном входе (HTTP 200 /log-in).
+with patch.object(em, "LOGIN_REVOKE_AT_END", True), patch.object(oa, "login_and_revoke_all") as login:
+    report = eng_t.admin_revoke("gpt2fa@x.com")
+    login.assert_not_called()
+    check("manual logout instructions", "Log out all" in report and "/release" in report)
+    check("missing token keeps quarantine", db.account_by_email("gpt2fa@x.com")["quarantined"])
+    check("manual release", "Карантин снят" in eng_t.admin_release("gpt2fa@x.com"))
+    check("refund without confirmation", "не подтверждено" in oa.refund_text("X"))
 
 print(f"\nALL {ok} CHECKS PASSED")
 
