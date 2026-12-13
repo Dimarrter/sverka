@@ -88,6 +88,11 @@ OPENAI_LOGOUT_ENDPOINTS = json.loads(os.getenv("OPENAI_LOGOUT_ENDPOINTS", json.d
     "https://chatgpt.com/backend-api/accounts/logout_all",
     "https://auth.openai.com/api/accounts/sessions/logout_all",
 ])))
+# Прокси для запросов к OpenAI (chatgpt.com / auth.openai.com).
+# Нужен, если IP сервера бота заблокирован edge-защитой (Cloudflare 403).
+# Поддерживаются HTTP(S) и SOCKS5: http://user:pass@host:port или socks5://user:pass@host:port
+# Пустое значение = без прокси (прямое соединение).
+OPENAI_PROXY = os.getenv("OPENAI_PROXY") or None)
 
 # --- Тестовый/короткий лот: длительность В СЕКУНДАХ по названию ---
 # Ключ — точное совпадение (или единственный подстроковый хит) названия заказа в

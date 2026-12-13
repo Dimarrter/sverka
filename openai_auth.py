@@ -35,7 +35,7 @@ import aiohttp
 import yarl
 
 import totp
-from config import OPENAI_LOGOUT_ENDPOINTS
+from config import OPENAI_LOGOUT_ENDPOINTS, OPENAI_PROXY
 
 log = logging.getLogger("openai")
 
@@ -43,6 +43,17 @@ AUTH_BASE = "https://auth.openai.com"
 CHATGPT_BASE = "https://chatgpt.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
+
+
+def _make_connector():
+    """Создаёт коннектор с прокси (если OPENAI_PROXY задан), иначе None (прямое соединение)."""
+    if OPENAI_PROXY:
+        try:
+            from aiohttp_socks import ProxyConnector
+            return ProxyConnector.from_url(OPENAI_PROXY)
+        except ImportError:
+            log.warning("openai: aiohttp_socks не установлен, прокси %s игнорируется", OPENAI_PROXY)
+    return None
 
 
 # ---------------- Диагностика HTTP-ответов ----------------
@@ -64,12 +75,17 @@ BODY_DIAG_LIMIT = 16384  #bounded diagnostic read, байт
 # Маркеры HTML-страниц отказов: позволяют установить причину 403 безguesswork.
 _HTML_MARKERS = (
     ("edge/cloudflare", ("just a moment", "cf-browser-verification", "cf_chl", "cloudflare",
-                         "attention required", "error code: 10", "enable javascript and cookies")),
+                         "attention required", "error code: 10", "enable javascript and cookies",
+                         # русскоязычные страницы Cloudflare
+                         "внимание", "требуется проверка", "подтвердите", "доступ запрещён",
+                         "доступ запрещен", "включите javascript", "момент", "проверка браузера")),
     ("region", ("unsupported_country_region_territory", "country or region",
                 "region is not supported", "vpn or proxy")),
     ("nextauth", ("csrftoken", "nextauth")),
     ("auth.openai", ("auth.openai.com", "auth0")),
 )
+
+_TITLE_RE = re.compile(r"<title[^>]*>([^<]{1,200})</title>", re.IGNORECASE | re.DOTALL)
 
 _ID_RE = re.compile(r"[a-zA-Z0-9_-]{8,96}")
 _CF_RAY_RE = re.compile(r"[a-f0-9]{16}-[a-z]{3}")
@@ -126,17 +142,33 @@ def _html_diagnosis(body: bytes) -> tuple[str, list[str]]:
     """Устанавливает причину отказа по маркерам HTML-страницы (например, при 403)."""
     text = (body or b"").decode("utf-8", "replace").lower()
     found = [name for name, marks in _HTML_MARKERS if any(m in text for m in marks)]
+    # Извлекаем <title> для дополнительной диагностики (безопасно: это не секрет)
+    title_m = _TITLE_RE.search((body or b"").decode("utf-8", "replace"))
+    title = title_m.group(1).strip()[:80] if title_m else ""
     if not text.strip():
         return "пустое тело ответа", found
     if "edge/cloudflare" in found:
         m = re.search(r"error code:\s*(\d{3,4})", text)
-        return ("запрос отклонён edge-защитой хоста (Cloudflare) до приложения"
-                + (f", код {m.group(1)}" if m else "")), found
+        reason = "запрос отклонён edge-защитой хоста (Cloudflare) до приложения"
+        if m:
+            reason += f", код {m.group(1)}"
+        if title:
+            reason += f", заголовок страницы: «{title}»"
+        return reason, found
     if "region" in found:
-        return "ограничение региона/VPN на стороне сервиса", found
+        reason = "ограничение региона/VPN на стороне сервиса"
+        if title:
+            reason += f", заголовок страницы: «{title}»"
+        return reason, found
     if "nextauth" in found or "auth.openai" in found:
-        return "страница приложения авторизации без машинной причины отказа", found
-    return "получена HTML-страница, распознанных маркеров причины нет", found
+        reason = "страница приложения авторизации без машинной причины отказа"
+        if title:
+            reason += f", заголовок страницы: «{title}»"
+        return reason, found
+    reason = "получена HTML-страница, распознанных маркеров причины нет"
+    if title:
+        reason += f", заголовок страницы: «{title}»"
+    return reason, found
 
 
 def _category_for(status: int, data, markers: list[str]) -> str:
@@ -156,9 +188,13 @@ def _category_for(status: int, data, markers: list[str]) -> str:
 
 def _hint_for(cat: str) -> str:
     if cat == CAT_ACCESS:
-        return ("Доступ запрещён ДО проверки пароля и 2FA: запрос отклонён защитой хоста или "
-                "сервисом. Проверьте вход из браузера администратора; автоматические повторы "
-                "приостановлены. При повторении передайте время и ID в поддержку.")
+        hint = ("Доступ запрещён ДО проверки пароля и 2FA: запрос отклонён защитой хоста или "
+                "сервисом. Автоматические повторы приостановлены.")
+        if not OPENAI_PROXY:
+            hint += (" Если IP сервера в регионе, заблокированном Cloudflare, задайте "
+                     "OPENAI_PROXY в .env (HTTP/SOCKS5 прокси из разрешённого региона).")
+        hint += " При повторении передайте время и ID в поддержку."
+        return hint
     if cat == CAT_RATE:
         return "Лимит запросов: попытки приостановлены до сброса лимита."
     if cat == CAT_SERVER:
@@ -289,7 +325,8 @@ async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
         return False, "session-token аккаунта не задан"
     details = []
     try:
-        async with aiohttp.ClientSession(headers={"User-Agent": UA}) as s:
+        async with aiohttp.ClientSession(headers={"User-Agent": UA},
+                                         connector=_make_connector()) as s:
             alive, why = await _session_alive(s, session_token)
             if alive is False:
                 # Мёртвый токен продавца НЕ означает, что сессия покупателя тоже закрыта.
@@ -404,6 +441,12 @@ async def _csrf_result(r):
                 reason = "ошибка разбора JSON"
         if data is None and (mime == "text/html" or body.lstrip()[:1] == b"<"):
             reason, markers = _html_diagnosis(body)
+            # Если маркеры в теле не найдены, но Server: cloudflare — это edge-блок
+            if not markers and "cloudflare" in (r.headers.get("Server", "") or "").lower():
+                markers = ["edge/cloudflare"]
+                reason = ("запрос отклонён edge-защитой хоста (Cloudflare) до приложения"
+                          + (f", заголовок страницы: «{_TITLE_RE.search(body.decode('utf-8', 'replace')).group(1).strip()[:80]}»"
+                             if _TITLE_RE.search(body.decode("utf-8", "replace")) else ""))
         elif data is None and mime not in ("application/json", "application/problem+json"):
             reason = _redact(body.decode("utf-8", "replace")[:200]) or reason
 
@@ -612,7 +655,8 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
     details: list[str] = []
     try:
         async with aiohttp.ClientSession(headers={"User-Agent": UA},
-                                         cookie_jar=aiohttp.CookieJar(unsafe=True)) as s:
+                                         cookie_jar=aiohttp.CookieJar(unsafe=True),
+                                         connector=_make_connector()) as s:
             # 1) Точка входа: NextAuth (CSRF + signin + цепочка). При отказе доступа
             #    (edge 403 HTML) или ошибке формата (поток изменён) — резервный вход
             #    через официально поддерживаемый OAuth authorize на auth.openai.com.
