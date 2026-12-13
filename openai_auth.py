@@ -22,7 +22,7 @@ import aiohttp
 import yarl
 
 import totp
-from config import OPENAI_PROXY, OPENAI_TIMEOUT, PROXY_SCHEMES
+from config import OPENAI_PROXY, OPENAI_TIMEOUT, PROXY_SCHEMES, OPENAI_LOGOUT_ENDPOINTS
 
 log = logging.getLogger("openai")
 
@@ -483,10 +483,15 @@ def _headers(session_token: str, access_token: str = "") -> dict:
 
 
 async def _session_alive(session, session_token: str) -> tuple[bool | None, str]:
-    """True — активность подтверждена, None — состояние неизвестно."""
+    """
+    True — сессия активна (выдан accessToken), False — завершена (401/403),
+    None — состояние неизвестно (сеть/формат/прочие коды).
+    """
     try:
         async with session.get(f"{CHATGPT_BASE}/api/auth/session",
                                headers=_headers(session_token), timeout=_timeout()) as r:
+            if r.status in (401, 403):
+                return False, f"HTTP {r.status}: accessToken не выдаётся"
             if r.status != 200:
                 return None, f"HTTP {r.status} [{_category_for(r.status, None, [])}]"
             if r.content_type != "application/json":
@@ -532,8 +537,64 @@ def session_logout_notice(session_token: str = "") -> str:
 
 
 async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
-    """Совместимость со старыми вызовами. Выход на одном устройстве недостаточен."""
-    return False, session_logout_notice(session_token)
+    """
+    «Выйти со всех устройств» сохранённым session-token: пробуем известные
+    logout-эндпоинты (OPENAI_LOGOUT_ENDPOINTS), затем УСПЕХ подтверждается только
+    проверкой /api/auth/session — если accessToken больше не выдаётся, сессия
+    действительно закрыта. HTTP 200 сам по себе успехом не считается.
+    Возвращает (True, детали) только при подтверждении; иначе (False, честная ошибка).
+    """
+    token = (session_token or "").strip()
+    if not token:
+        return False, session_logout_notice("")
+    connector = None
+    try:
+        connector = _make_connector()
+    except ProxyConfigError as e:
+        return False, f"конфиг прокси: {e}"
+    timeout = aiohttp.ClientTimeout(total=max(5, int(OPENAI_TIMEOUT or 25)))
+    tried = []
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                                         headers={"User-Agent": UA}) as s:
+            for url in LOGOUT_ENDPOINTS:
+                r, cat, err = await _request(
+                    s, "POST", url, headers=_headers(token),
+                    allow_redirects=False)
+                if r is None:
+                    tried.append(f"{url} → сеть: {err}")
+                    continue
+                async with r:
+                    raw = await _read_body_bounded(r)
+                    meta = _safe_meta(r, len(raw))
+                    status = r.status
+                if status < 400:
+                    alive, why = await _session_alive(s, token)
+                    if alive is False:
+                        return True, (f"POST {url} → HTTP {status}; проверка: "
+                                      f"accessToken не выдаётся ({why})")
+                    if alive is None:
+                        tried.append(f"{url} → HTTP {status}, но состояние сессии "
+                                     f"не подтверждено: {why}")
+                        continue
+                    tried.append(f"{url} → HTTP {status}, сессия всё ещё активна")
+                else:
+                    reason, cat2, _m = _error_detail(status, r.headers, raw)
+                    tried.append(f"{url} → HTTP {status} [{cat2}] — {reason}, {_meta_str(meta)}")
+            # ни один прямой logout не подтвердился: возможно, токен уже мёртв
+            # (покупатель завершил ВСЕ сессии) — это НЕ подтверждает наш отзыв.
+            alive, why = await _session_alive(s, token)
+            if alive is False:
+                return False, ("session-token недействителен (accessToken не выдаётся) — "
+                               "отзыв подтвердить нельзя: возможно, покупатель завершил все "
+                               "сессии, включая сессию владельца. " + LOGOUT_GUIDE)
+            detail = "; ".join(tried)[:600]
+            return False, (f"ни один logout-эндпоинт не дал подтверждаемого результата: "
+                           f"{detail}. Состояние сессии: {why}. " + LOGOUT_GUIDE)
+    except ProxyConfigError as e:
+        return False, f"конфиг прокси: {e}"
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        return False, f"сеть при отзыве: {type(e).__name__} ({_network_label()})"
 
 
 # Поток NextAuth/auth.openai.com приватный и может меняться — все шаги best-effort
@@ -551,6 +612,9 @@ AUTH_CLIENT_ID = os.getenv("OPENAI_AUTH_CLIENT_ID", "app_X8zY6vW2pQ9tR3dE7nK1jL5
 # привязан к cookie конкретной сессии входа, поэтому передаётся аргументом, а не
 # хранится в модуле (иначе резервный вход повторял бы чужой state/nonce).
 SESSION_COOKIE = "__Secure-next-auth.session-token"
+# Список logout-эндпоинтов берётся из конфига (OPENAI_LOGOUT_ENDPOINTS); модульная
+# псевдоним-переменная нужна тестам и /health, чтобы список можно было подменить.
+LOGOUT_ENDPOINTS = OPENAI_LOGOUT_ENDPOINTS
 _TICKET_RE = re.compile(r"[?&]ticket=([^&\s\"'<>]+)")
 _CB_CACHE: dict[str, re.Pattern] = {}
 
@@ -772,16 +836,322 @@ async def _oauth_entry(s, authorize_url: str = "") -> tuple[str, str, str]:
     return "", "", detail + "[format]: цепочка прервана, нет ticket/callback"
 
 
+def _form_action(body: str, hint: str = "") -> str:
+    """
+    POST-адрес шага входа, найденный в HTML. OpenAI рендерит формы вида
+    <form ... action="/log-in/password" ...>. `hint` — подстрока, которой должен
+    быть обязан соответствовать action (например "password"); если подсказка не
+    найдена — возвращается первая /action из тела. Пустая строка — форма не распознана.
+    """
+    actions = re.findall(r'<form[^>]+action="([^"]+)"', body or "", re.IGNORECASE)
+    if hint:
+        for a in actions:
+            if hint in a:
+                return a
+    for a in actions:
+        if "/log-in" in a or "password" in a or "mfa" in a:
+            return a
+    return actions[0] if actions else ""
+
+
+def _screen_of(body: str) -> str:
+    """По разметке страницы определяет текущий шаг входа: password / mfa / unknown."""
+    low = (body or "").lower()
+    if "mfa" in low or "verification code" in low or "двухфактор" in low \
+            or "two-factor" in low or "enter the code" in low:
+        return "mfa"
+    if 'type="password"' in low or "password" in low:
+        return "password"
+    return "unknown"
+
+
+def _code_from_challenge(data) -> str:
+    """Код email-верификации из JSON-ответа auth.openai.com (если сервис его показал)."""
+    if isinstance(data, dict):
+        for key in ("code", "verification_code", "otp"):
+            v = data.get(key)
+            if isinstance(v, str) and re.fullmatch(r"\d{4,8}", v.strip()):
+                return v.strip()
+    return ""
+
+
+async def _login_chain(s, email_addr: str, password: str, totp_secret: str,
+                       get_email_code) -> tuple[str, str]:
+    """
+    Полная цепочка NextAuth → OAuth: csrf → signin/openai → authorize →
+    email_password → (TOTP | код из письма) → callback → session-token из cookie-jar.
+    Возвращает (session_token, detail); при неудаче token пустой и detail объясняет шаг.
+    Best-effort: приватный поток может сменить разметку — тогда честная ошибка формата.
+    """
+    # 1. CSRF-токен NextAuth
+    r, cat, err = await _request(s, "GET", f"{CHATGPT_BASE}/api/auth/csrf")
+    if r is None:
+        return "", f"csrf: {err} [{cat}] ({_network_label()})"
+    async with r:
+        csrf, err = await _csrf_result(r)
+    if not csrf:
+        return "", err
+
+    # 2. signin/openai — редирект на реальный authorize (state/nonce живые)
+    r, cat, err = await _request(
+        s, "POST", f"{CHATGPT_BASE}/api/auth/signin/openai",
+        data={"callbackUrl": f"{CHATGPT_BASE}/", "csrfToken": csrf, "json": "false"},
+        headers={"Origin": CHATGPT_BASE, "Referer": f"{CHATGPT_BASE}/",
+                 "Content-Type": "application/x-www-form-urlencoded"},
+        allow_redirects=False)
+    if r is None:
+        return "", f"signin/openai: {err} [{cat}] ({_network_label()})"
+    async with r:
+        loc = r.headers.get("Location", "")
+        raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
+        meta = _safe_meta(r, len(raw))
+        url = _next_url(str(r.url), loc) if r.status in (301, 302, 303, 307, 308) else ""
+    if r.status >= 400:
+        return "", _oauth_failure("signin/openai", r.status, r.headers, raw, meta)
+    if not url:
+        authorize_url = ""
+        m = re.search(r'(https://auth\.openai\.com/[^\s"\'<>]*authorize[^\s"\'<>]*)',
+                      raw.decode("utf-8", "replace"))
+        if m:
+            authorize_url = m.group(1)
+        ticket, cb, detail = await _oauth_entry(s, authorize_url)
+        if not cb and not ticket:
+            return "", f"signin/openai: authorize-редирект не получен — {detail}"
+
+    # 3–6. Идём по цепочке до email_password; ticket/callback ищем в теле и Location
+    step_name = "authorize"
+    email_pw_url = ""
+    visited = set()
+    while url and url not in visited:
+        visited.add(url)
+        r, cat, err = await _request(s, "GET", url, allow_redirects=False)
+        if r is None:
+            return "", f"{step_name}: {err} [{cat}] ({_network_label()})"
+        async with r:
+            status = r.status
+            headers = dict(r.headers)
+            loc = headers.get("Location", "")
+            raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
+            meta = _safe_meta(r, len(raw))
+            cur = str(r.url)
+        body = raw.decode("utf-8", "replace")
+        if status >= 400:
+            return "", _oauth_failure(step_name, status, headers, raw, meta)
+        cb = _callback_re().search(loc) or _callback_re().search(body)
+        if cb:
+            return await _finish_with_callback(s, cb.group(0))
+        m = _TICKET_RE.search(loc) or _TICKET_RE.search(cur) or _TICKET_RE.search(body)
+        if m and "email_password" not in (loc or cur):
+            t = m.group(1)
+            email_pw_url = f"{AUTH_BASE}/api/accounts/email_password?ticket={t}"
+        if status in (301, 302, 303, 307, 308):
+            nxt = _next_url(cur, loc)
+            if "email_password" in nxt:
+                email_pw_url = nxt
+            step_name = "authorize→" + (nxt.split("?")[0].rsplit("/", 1)[-1] or "chain")
+            url = nxt
+            continue
+        form = _form_action(body, "password")
+        if form:
+            email_pw_url = _next_url(cur, form)
+            break
+        screen = _screen_of(body)
+        if screen == "password":
+            email_pw_url = cur
+            break
+        return "", _missing_oauth(step_name, meta)
+
+    if not email_pw_url:
+        return "", ("цепочка oauth: страница ввода пароля не найдена "
+                    "(нет ticket/form action). Причина не установлена.")
+
+    # 7. Отправка логина/пароля
+    r, cat, err = await _request(
+        s, "POST", email_pw_url,
+        json={"email": email_addr, "password": password, "screen_hint": "login"},
+        headers={"Content-Type": "application/json", "Origin": AUTH_BASE,
+                 "Referer": email_pw_url})
+    if r is None:
+        return "", f"email_password: {err} [{cat}] ({_network_label()})"
+    async with r:
+        status = r.status
+        headers = dict(r.headers)
+        raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
+        meta = _safe_meta(r, len(raw))
+        data = await _safe_json(r) if r.content_type and "json" in r.content_type else None
+        loc = r.headers.get("Location", "")
+    if status >= 400:
+        reason, cat2, markers = _error_detail(status, headers, raw)
+        return "", (f"email_password: HTTP {status} [{cat2}] — {reason}, {_meta_str(meta)}"
+                    + f". {_hint_for(cat2)}")
+
+    # 8. Следующий шаг: mfa / callback / redirect_to
+    urls = _extract_urls(data) if data is not None else []
+    body = raw.decode("utf-8", "replace")
+    next_step = (loc or (urls[0] if urls else "")
+                 or _form_action(body, "mfa") or _form_action(body, "password") or "")
+    if next_step:
+        next_step = _next_url(str(yarl.URL(email_pw_url)), next_step) \
+            if next_step.startswith("/") else next_step
+    cb = _callback_re().search(next_step) or _callback_re().search(body) or _callback_re().search(loc)
+    if cb:
+        return await _finish_with_callback(s, cb.group(0))
+
+    needs_mfa = "mfa" in (next_step or "").lower() or _screen_of(body) == "mfa" \
+        or "challenge" in (next_step or "").lower()
+    if not needs_mfa:
+        # пароля хватило: идём по оставшейся цепочке за callback
+        if next_step:
+            return await _follow_to_callback(s, next_step)
+        return "", ("после email_password не найден ни callback, ни шаг 2FA "
+                    "[format]. Причина не установлена.")
+
+    # 9. 2FA: TOTP локально, иначе код из письма через колбэк
+    code = ""
+    via = ""
+    if totp_secret:
+        try:
+            code, _left = totp.fresh_code(totp.normalize_secret(totp_secret))
+            via = "TOTP"
+        except Exception:
+            code = ""
+    if not code and callable(get_email_code):
+        for _ in range(max(1, LOGIN_EMAIL_CODE_TRIES)):
+            try:
+                code = await asyncio.wait_for(get_email_code(), timeout=LOGIN_EMAIL_CODE_WAIT_SECONDS * 2)
+            except Exception:
+                code = ""
+            if code:
+                via = "email"
+                break
+            await asyncio.sleep(LOGIN_EMAIL_CODE_WAIT_SECONDS)
+    if not code:
+        return "", ("шаг 2FA запрошен, но код недоступен: "
+                    + ("нет TOTP-ключа и нет доступа к почте аккаунта"
+                       if not get_email_code else "код из письма не получен"))
+
+    mfa_url = next_step if ("mfa" in (next_step or "").lower()) else f"{AUTH_BASE}/api/accounts/mfa/authenticator"
+    r, cat, err = await _request(
+        s, "POST", mfa_url, json={"code": code},
+        headers={"Content-Type": "application/json", "Origin": AUTH_BASE,
+                 "Referer": mfa_url})
+    if r is None:
+        return "", f"mfa: {err} [{cat}] ({_network_label()})"
+    async with r:
+        status = r.status
+        headers = dict(r.headers)
+        raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
+        meta = _safe_meta(r, len(raw))
+        data = await _safe_json(r) if r.content_type and "json" in r.content_type else {}
+        loc = r.headers.get("Location", "")
+    if status >= 400:
+        reason, cat2, markers = _error_detail(status, headers, raw)
+        return "", (f"mfa ({via}): HTTP {status} [{cat2}] — {reason}, {_meta_str(meta)}"
+                    + f". {_hint_for(cat2)}")
+    cb = _callback_re().search(loc)
+    if not cb and isinstance(data, dict):
+        for u in _extract_urls(data):
+            cb = _callback_re().search(u)
+            if cb:
+                break
+    if not cb:
+        chain_url = ""
+        if isinstance(data, dict):
+            us = _extract_urls(data)
+            chain_url = us[0] if us else ""
+        chain_url = chain_url or loc
+        if chain_url:
+            return await _follow_to_callback(s, chain_url)
+        return "", _missing_oauth(f"mfa ({via})", meta)
+    return await _finish_with_callback(s, cb.group(0))
+
+
+async def _follow_to_callback(s, url: str) -> tuple[str, str]:
+    """Идёт по GET-редиректам, пока в URL/теле не появится callback с code=; затем забирает токен."""
+    visited = set()
+    for _ in range(8):
+        if not url or url in visited:
+            break
+        visited.add(url)
+        r, cat, err = await _request(s, "GET", url, allow_redirects=False)
+        if r is None:
+            return "", f"callback-chain: {err} [{cat}] ({_network_label()})"
+        async with r:
+            status = r.status
+            headers = dict(r.headers)
+            loc = r.headers.get("Location", "")
+            raw = await _read_body_bounded(r, PAGE_READ_LIMIT)
+            meta = _safe_meta(r, len(raw))
+            cur = str(r.url)
+        if status >= 400:
+            return "", _oauth_failure("callback-chain", status, headers, raw, meta)
+        cb = _callback_re().search(cur) or _callback_re().search(loc) \
+            or _callback_re().search(raw.decode("utf-8", "replace"))
+        if cb:
+            return await _finish_with_callback(s, cb.group(0))
+        if status in (301, 302, 303, 307, 308):
+            url = _next_url(cur, loc)
+            continue
+        return "", _missing_oauth("callback-chain", meta)
+    return "", "цепочка прервана: callback с code= не найден"
+
+
+async def _finish_with_callback(s, callback_url: str) -> tuple[str, str]:
+    """GET callback/openai?code=… — NextAuth выдаёт __Secure-next-auth.session-token."""
+    r, cat, err = await _request(s, "GET", callback_url, allow_redirects=True)
+    if r is None:
+        return "", f"callback: {err} [{cat}] ({_network_label()})"
+    async with r:
+        meta = _safe_meta(r)
+        token = _session_token_from_jar(s)
+    if token:
+        return token, f"callback → HTTP {r.status}; session-token получен"
+    return "", f"callback: HTTP {r.status} [{CAT_FORMAT}] — session-token в cookie не установлен, {_meta_str(meta)}"
+
+
 async def login_get_session_token(email_addr: str, password: str, totp_secret: str = "",
                                   get_email_code=None, force: bool = False) -> tuple[str, str]:
-    """Совместимость со старыми вызовами. Вход выполняет владелец в браузере."""
-    return "", INTERACTIVE_LOGIN_REQUIRED
+    """
+    Полный автоматический вход (CSRF → authorize → credentials → 2FA → callback)
+    ради свежего session-token. Нужен, чтобы отозвать ВСЕ сессии, когда сохранённый
+    токен мёртв или не задан (покупатель «выкинул» сессию владельца).
+    Возвращает (token, detail); '' + честная ошибка при отказе любого шага.
+    """
+    if edge_cooldown_active():
+        return "", _cooldown_text()
+    connector = None
+    try:
+        connector = _make_connector()
+    except ProxyConfigError as e:
+        return "", f"конфиг прокси: {e}"
+    timeout = aiohttp.ClientTimeout(total=max(5, int(OPENAI_TIMEOUT or 25)))
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                                         headers={"User-Agent": UA},
+                                         cookies=None) as s:
+            return await _login_chain(s, email_addr, password, totp_secret, get_email_code)
+    except ProxyConfigError as e:
+        return "", f"конфиг прокси: {e}"
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        return "", f"сеть: {type(e).__name__} ({_network_label()})"
 
 
 async def login_and_revoke_all(email_addr: str, password: str, totp_secret: str = "",
                                get_email_code=None, force: bool = False) -> tuple[bool, str]:
-    """Вход в новую сессию не подтверждает завершение остальных."""
-    return False, "Отзыв всех сессий не подтверждён. " + LOGOUT_GUIDE
+    """
+    Резервный способ закрыть доступ: бот сам входит по логину/паролю (+2FA), получает
+    свежий session-token и им отзывает все сессии (включая покупательскую).
+    Успех=True только если отзыв подтверждён (accessToken перестал выдаваться).
+    """
+    token, detail = await login_get_session_token(email_addr, password, totp_secret,
+                                                  get_email_code=get_email_code, force=force)
+    if not token:
+        return False, f"вход не выполнен: {detail}"
+    ok, rev_detail = await revoke_all_sessions(token)
+    if ok:
+        return True, f"вход выполнен ({detail}); отзыв всех сессий подтверждён: {rev_detail}"
+    return False, (f"вход выполнен, но отзыв НЕ подтверждён: {rev_detail}. "
+                   + LOGOUT_GUIDE)
 
 
 # ---------------- Тексты сообщений (FunPay — обычный текст) ----------------
