@@ -23,6 +23,11 @@ PASSWORD = "PaSsWoRd-SECRET-42"
 TOKEN = "tok-123"
 
 
+@pytest.fixture(autouse=True)
+def local_only(monkeypatch):
+    monkeypatch.setattr(oa, "OPENAI_PROXY", "")
+
+
 def make_app(state):
     app = web.Application()
 
@@ -35,14 +40,22 @@ def make_app(state):
 
     async def signin(request):
         state["hits"]["signin"] += 1
+        if state.get("plain"):
+            raise web.HTTPFound(location=state["base"] + "/authorize")
         raise web.HTTPFound(location=state["base"] + "/authorize?ticket=T1&client_id=x")
 
     async def authorize(request):
         state["hits"]["authorize"] += 1
-        return web.Response(text="<html>login screen</html>", content_type="text/html")
+        if state.get("cycle"):
+            raise web.HTTPFound(location=state["base"] + "/authorize")
+        return web.Response(status=state.get("status", 200), content_type="text/html",
+                            text=f"<html><title>{PASSWORD}</title>{TOKEN}</html>",
+                            headers={"Set-Cookie": "sid=PrivateCookie"})
 
     async def oauth_authorize(request):
         state["hits"]["oauth_authorize"] += 1
+        if state.get("plain"):
+            return web.Response(text="<html></html>", content_type="text/html")
         if state.get("block_oauth"):
             # как в бою: Cloudflare-страница с Server/cf-ray, без тела-«причины»
             return web.Response(status=403, text=CF_PAGE, content_type="text/html",
@@ -339,3 +352,45 @@ def test_no_secrets_in_logs():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("reserve,status,category", [
+    (False, 200, "format"), (True, 200, "format"), (False, 401, "access"),
+])
+def test_unexpected_oauth_response(reserve, status, category, caplog):
+    state = new_state()
+    state.update(plain=True, block_csrf=reserve, status=status)
+
+    async def go(base):
+        return await oa.login_get_session_token("a@b.c", PASSWORD)
+
+    token, detail = run(state, go)
+    assert not token and f"HTTP {status} [{category}]" in detail
+    assert "type=text/html" in detail and "поток" not in detail.lower()
+    assert state["hits"]["authorize"] == int(not reserve)
+    assert state["hits"]["oauth_authorize"] == int(reserve)
+    assert state["hits"]["email_password"] == 0
+    for secret in (PASSWORD, TOKEN, "PrivateCookie"):
+        assert secret not in detail + caplog.text
+
+
+def test_oauth_timeout(monkeypatch):
+    async def timeout(session):
+        raise asyncio.TimeoutError(PASSWORD)
+
+    monkeypatch.setattr(oa, "_nextauth_entry", timeout)
+    token, detail = asyncio.run(oa.login_get_session_token("a@b.c", PASSWORD))
+    assert not token and "[network]" in detail and PASSWORD not in detail
+
+
+def test_redirect_loop_stops_before_repeat():
+    state = new_state()
+    state.update(plain=True, cycle=True)
+
+    async def go(base):
+        return await oa.login_get_session_token("a@b.c", PASSWORD)
+
+    token, detail = run(state, go)
+    assert not token and "[format]" in detail
+    assert state["hits"]["authorize"] == 1
+    assert state["hits"]["oauth_authorize"] == 0

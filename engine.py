@@ -17,7 +17,7 @@ import openai_auth as oa
 import totp
 from config import (
     AUTO_DELIVERY, DEFAULT_RENT_MINUTES, EXTEND_SAME_BUYER, FUNPAY_TITLE_MAP,
-    FUNPAY_TITLE_SECONDS, LOGIN_REVOKE_AT_END, MAX_RENT_HOURS, PENDING_RETRY_SECONDS,
+    FUNPAY_TITLE_SECONDS, MAX_RENT_HOURS, PENDING_RETRY_SECONDS,
     RENT_KEYWORDS, SECURITY_CHECK_MINUTES, TZ_OFFSET_HOURS, WARN_BEFORE_MINUTES,
 )
 
@@ -330,16 +330,7 @@ class RentalEngine:
             "cookie": " Вход по cookie — код покупателю не нужен.",
             "none": " ⚠️ Код входа выдать не смогу: нет ни 2FA-ключа, ни пароля приложения почты.",
         }[code_mode]
-        warn = ""
-        if not account.get("session_token"):
-            if LOGIN_REVOKE_AT_END and account.get("password"):
-                warn = (" ⚠️ Session-token нет — в конце аренды войду в аккаунт по логину/паролю "
-                        "и закрою все сессии сам. Надёжнее всё равно: /token " +
-                        escape(account["email"]) + " <token>.")
-            else:
-                warn = (" ⚠️ Session-token нет и вход по паролю недоступен — по окончании аренды "
-                        "аккаунт уйдёт в карантин до ручного закрытия доступа. Добавьте: /token " +
-                        escape(account["email"]) + " <token>.")
+        warn = " ⚠️ По окончании потребуется вручную завершить все сессии в ChatGPT."
         self.notify_admin(f"🟢 Выдача: #{oid} · {escape(buyer_name)} · {oa.hours_label(hours)} · "
                           f"{escape(account['email'])} · до {fmt_ends(rental['ends_at'])}."
                           f"{code_note}{warn}")
@@ -562,57 +553,26 @@ class RentalEngine:
         return _get_code
 
     def _revoke_access(self, account: dict | None) -> tuple[bool, bool, str, str]:
-        """Порядок подтверждений прекращения доступа. Возвращает (kicked, kick_ok, detail, via).
+        """Без подтверждения нельзя очищать токен или снимать карантин.
 
-        Главное правило: отсутствие или недействительность СЕССИИ ВЛАДЕЛЬЦА — не
-        доказательство, что завершена сессия ПОКУПАТЕЛЯ (покупатель может «выйти со
-        всех устройств», сохранив свою авторизацию). Поэтому:
-        1) отзыв сохранённым session-token;
-        2) если не подтвердился — фолбэк: полноценный вход по логину/паролю
-           (2FA — TOTP-ключ или код из письма), свежий токен, «выйти со всех устройств»;
-        3) оба способа не дали подтверждения → kick_ok=False → карантин в _end_rental."""
-        kicked = kick_ok = False
-        detail, via = "", ""
-        if account and account.get("session_token"):
-            kicked = True
-            kick_ok, detail = asyncio.run(oa.revoke_all_sessions(account["session_token"]))
-            via = "session-token"
-            if kick_ok:
-                # токен отозван вместе со всеми сессиями — хранить его больше нельзя
-                db.update_account(account["email"], session_token="")
-        elif account:
-            detail = "session-token не задан"
-        else:
-            detail = "аккаунт аренды не найден в базе"
-        if account and not kick_ok and LOGIN_REVOKE_AT_END:
-            if account.get("password"):
-                login_ok, login_detail = asyncio.run(oa.login_and_revoke_all(
-                    account["email"], account["password"],
-                    (account.get("totp_secret") or "").strip(),
-                    self._mk_email_code_cb(account)))
-                detail = (detail + " | " if detail else "") + "вход под конец аренды: " + login_detail
-                if login_ok:
-                    kicked, kick_ok, via = True, True, "login+revoke"
-                    # свежий токен «сгорел» вместе со всеми сессиями — в базе ему не место
-                    db.update_account(account["email"], session_token="")
-            else:
-                detail += " | вход по паролю невозможен (пароль не сохранён — режим cookie?)"
-        return kicked, kick_ok, detail, via
+        >>> RentalEngine._revoke_access(None, {"session_token": "dummy"})[:2]
+        (False, False)
+        >>> RentalEngine._revoke_access(None, {})[:2]
+        (False, False)
+        """
+        if account is None:
+            return False, False, "Аккаунт не найден в базе", ""
+        return False, False, oa.session_logout_notice(account.get("session_token")), ""
 
     def _end_rental(self, rental: dict, reason: str):
         account = db.account_by_id(rental["account_id"])
         oid = rental["funpay_order_id"]
         kicked, kick_ok, detail, via = self._revoke_access(account)
+        # До завершения записи аккаунт должен быть исключён из повторной выдачи.
+        if account and not kick_ok:
+            db.set_quarantine(account["email"], True,
+                              f"{reason} #{oid}: отзыв сессий не подтверждён — {detail[:180]}")
         db.finish_rental(rental["id"], kicked, kick_ok, reason)
-        # --- Карантин: подтверждённый отзыв → аккаунт снова в выдаче; нет → блок ---
-        if account:
-            if kick_ok:
-                if account.get("quarantined"):
-                    db.set_quarantine(account["email"], False)
-            else:
-                db.set_quarantine(account["email"], True,
-                                  "%s #%s: отзыв сессий не подтверждён — %s"
-                                  % (reason, oid, detail[:180]))
 
         buyer_notified = True
         if rental["chat_id"]:
@@ -630,34 +590,16 @@ class RentalEngine:
         else:
             head = f"⌛ Аренда #{oid} завершена"
         msg = (f"{head} · {escape(rental['buyer_name'])} · {escape(email_addr)}.\n"
-               f"Отзыв сессий: {'✅ успешно' if kick_ok else '⚠️ НЕ выполнен'}"
+               f"Отзыв сессий: {'✅ успешно' if kick_ok else '⚠️ не подтверждён'}"
                + (f" (через {via})" if via else "") + f" — {escape(detail)}.")
         if rental["chat_id"] and not buyer_notified:
             msg += ("\n⚠️ Сообщение покупателю в чат FunPay НЕ ушло — напишите ему вручную, "
                     "что аренда окончена.")
         elif not rental["chat_id"]:
             msg += "\n⚠️ Чат FunPay не сохранён — покупатель не уведомлён об окончании аренды."
-        if kick_ok:
-            msg += (f"\nВсе сессии аккаунта закрыты, старый session-token недействителен. "
-                    f"Войдите в {escape(email_addr)} заново и обновите токен: "
-                    f"/token {escape(email_addr)} &lt;новый token&gt;.\n"
-                    f"Если старый пароль не подошёл — его мог сменить покупатель. "
-                    f"Восстановите доступ через почту и выполните: "
-                    f"/rotate {escape(email_addr)} &lt;новый пароль&gt;.")
-        else:
-            if "[access]" in (detail or "") and not oa.OPENAI_PROXY:
-                msg += ("\n🌐 Причина — отказ доступа до проверки пароля: IP сервера закрыт для "
-                        "OpenAI (для серверов в РФ это типичная ситуация). Задайте OPENAI_PROXY "
-                        "в .env (http:// или socks5:// из разрешённого региона), перезапустите "
-                        "бота и проверьте путь командой /proxy.")
-            msg += ("\nЗакройте доступ вручную: chatgpt.com → Settings → Security → "
-                    "Active sessions → Log out all (или смените пароль аккаунта). "
-                    "Если смена пароля уже была — восстановите доступ через почту и выполните "
-                    "/rotate &lt;email&gt; &lt;новый пароль&gt;."
-                    "\n🚫 АККАУНТ В КАРАНТИНЕ: повторная выдача заблокирована, пока прекращение доступа "
-                    "не подтверждено. /revoke " + escape(email_addr) +
-                    " — бот сам войдёт по логину/паролю и отзовёт все сессии; /release " + escape(email_addr) +
-                    " — снять карантин вручную (только если доступ закрыли сами).")
+        if account and not kick_ok:
+            msg += ("\n🚫 Аккаунт в карантине. Только после проверки выхода со всех "
+                    "устройств подтвердите его командой /release " + escape(email_addr) + ".")
         code_state = "не выдавался"
         if rental.get("code_sent"):
             code_state = {
@@ -669,7 +611,7 @@ class RentalEngine:
             msg += ("\n🔐 Аккаунт защищён 2FA: повторно код не выдаётся, поэтому войти заново "
                     "покупатель не сможет — секрет ключа хранится только у бота.")
         self.notify_admin(msg)
-        log.info("rental %s ended (%s), kick_ok=%s: %s", oid, reason, kick_ok, detail)
+        log.info("rental %s ended (%s), kick_ok=%s", oid, reason, kick_ok)
 
     def on_refund(self, order_id: str):
         rental = db.rental_by_order(order_id)
@@ -683,36 +625,25 @@ class RentalEngine:
             return "Аккаунт не найден: " + email_addr
         if not account.get("quarantined"):
             return "Аккаунт и не был в карантине: " + email_addr
+        if any(r["account_id"] == account["id"] for r in db.all_active_rentals()):
+            return "Есть активная аренда. Карантин сохранён."
+        # /release — ручное подтверждение выхода со всех устройств.
+        if account.get("session_token"):
+            db.update_account(email_addr, session_token="")
         db.set_quarantine(email_addr, False)
-        return ("🔓 Карантин снят: " + email_addr + ". Убедитесь, что доступ покупателя реально "
-                "закрыт (logout all / смена пароля), и обновите токен: /token " + email_addr +
-                " <новый token>.\nЕсли меняли пароль — сначала /rotate " + email_addr +
-                " <новый пароль>.")
+        return ("Принято ручное подтверждение завершения сессий. Карантин снят. "
+                "Сохранённый session-token сброшен. При необходимости обновите его.")
 
     def admin_revoke(self, email_addr: str) -> str:
-        """Ручной запуск фолбэка: бот входит в аккаунт по логину/паролю и закрывает
-        ВСЕ сессии; при подтверждении снимает карантин."""
+        """Запрос ручного завершения сессий без снятия карантина."""
         account = db.account_by_email(email_addr)
         if not account:
             return "Аккаунт не найден: " + email_addr
         if any(r["account_id"] == account["id"] for r in db.all_active_rentals()):
-            return ("На аккаунте активная аренда — сначала завершите её (/end …), "
-                    "иначе вход с отзывом выбросит и текущего покупателя.")
-        if not account.get("password"):
-            return ("Вход по паролю невозможен: пароля нет (режим cookie?). "
-                    "Закройте сессии вручную и снимите карантин: /release " + email_addr)
-        ok, detail = asyncio.run(oa.login_and_revoke_all(
-            account["email"], account["password"],
-            (account.get("totp_secret") or "").strip(),
-            self._mk_email_code_cb(account), force=True))
-        if ok:
-            db.update_account(email_addr, session_token="")
-            db.set_quarantine(email_addr, False)
-            self.notify_admin("✅ Ручной отзыв сессий по " + escape(email_addr) +
-                              " подтверждён: " + escape(detail[:250]) + ". Карантин снят.")
-            return ("✅ Бот вошёл в аккаунт и закрыл ВСЕ сессии, карантин снят. "
-                    "Обновите токен для следующей аренды: /token " + email_addr + " <token>.")
-        return "❌ Подтвердить отзыв не удалось: " + detail[:300]
+            return "На аккаунте активная аренда. Сначала завершите её (/end …)."
+        db.set_quarantine(email_addr, True, "Отзыв всех сессий не подтверждён")
+        return (oa.session_logout_notice(account.get("session_token")) +
+                " Аккаунт в карантине. Только после проверки выполните /release " + email_addr)
 
     def admin_end(self, order_id: str) -> str:
         rental = db.rental_by_order(order_id)

@@ -2,21 +2,8 @@
 """
 Работа с аккаунтами ChatGPT (OpenAI) и тексты сообщений покупателю.
 
-ОТЗЫВ ДОСТУПА («выкинуть» покупателя после аренды):
-используем session-token аккаунта (cookie __Secure-next-auth.session-token),
-который продавец один раз копирует из своего браузера. Бот вызывает приватный
-эндпоинт «выйти со всех устройств» и проверяет, что сессия умерла.
-
-ВАЖНО:
-* Приватные эндпоинты OpenAI не документированы и могут меняться — список
-  кандидатов настраивается через OPENAI_LOGOUT_ENDPOINTS. Бот пробует их по
-  очереди и в конце проверяет /api/auth/session: если accessToken больше не
-  выдаётся — отзыв подтверждён.
-* «Выйти со всех устройств» завершает и сессию продавца тоже. После успешного
-  отзыва бот напоминает админу обновить session-token аккаунта (/token).
-* Если отзыв не удался — бот честно сообщает админу, что нужно закрыть сессии
-  вручную: chatgpt.com → Settings → Security → Active sessions → Log out all
-  (или сменить пароль аккаунта — это тоже выбрасывает все устройства).
+Завершение всех сессий подтверждает администратор в настройках ChatGPT.
+Состояние отдельной cookie не подтверждает завершение остальных сессий.
 
 ЗАЩИТА ОТ СМЕНЫ ПАРОЛЯ:
 покупатель получает только логин/пароль от chatgpt.com. Смена пароля и email
@@ -35,7 +22,7 @@ import aiohttp
 import yarl
 
 import totp
-from config import OPENAI_LOGOUT_ENDPOINTS, OPENAI_PROXY, OPENAI_TIMEOUT, PROXY_SCHEMES
+from config import OPENAI_PROXY, OPENAI_TIMEOUT, PROXY_SCHEMES
 
 log = logging.getLogger("openai")
 
@@ -98,7 +85,7 @@ CAT_ACCESS = "access"        # 401/403: ограничение доступа (e
 CAT_RATE = "rate_limit"      # 429: лимит запросов
 CAT_SERVER = "server"        # 5xx: ошибка сервиса
 CAT_NETWORK = "network"      # таймаут, DNS, обрыв соединения
-CAT_FORMAT = "format"        # ответ получен, но непригоден (нет CSRF/JSON, поток изменён)
+CAT_FORMAT = "format"        # ответ получен, но непригоден (нет CSRF/JSON)
 CAT_UNKNOWN = "unknown"      # прочие коды (4xx без распознанной причины)
 
 RETRYABLE_CATEGORIES = (CAT_NETWORK, CAT_SERVER, CAT_RATE)
@@ -176,7 +163,7 @@ def _safe_meta(r, body_len: int | None = None) -> dict:
         "bytes": body_len if body_len is not None else r.headers.get("Content-Length", "?"),
         "req_id": req_id if _ID_RE.fullmatch(req_id) else "нет",
         "cf_ray": cf_ray if _CF_RAY_RE.fullmatch(cf_ray) else "нет",
-        "server": (r.headers.get("Server", "") or "-")[:40],
+
         "redirects": len(r.history),
     }
 
@@ -189,6 +176,10 @@ async def _read_body_bounded(r, limit: int = BODY_DIAG_LIMIT) -> bytes:
     """Ограниченное чтение тела (диагностика): не более `limit` байт и 5 секунд."""
     try:
         return await asyncio.wait_for(r.content.read(limit), timeout=5)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        if limit == PAGE_READ_LIMIT:
+            raise
+        return b""
     except Exception:
         return b""
 
@@ -200,62 +191,34 @@ def _title_of(body: bytes) -> str:
 
 
 def _html_diagnosis(body: bytes, headers=None, status: int | None = None) -> tuple[str, list[str]]:
-    """
-    Устанавливает причину отказа по маркерам HTML-страницы и заголовкам ответа.
-
-    headers важен, когда тело не говорит ничего: страница-заглушка Turnstile или
-    русскоязычная «Доступ запрещён» может не содержать ни одного из маркеров, но
-    Server: cloudflare при 403 однозначно показывает, что отказала edge-защита
-    хоста ДО приложения OpenAI (то есть запрос даже не дошёл до проверки пароля).
-    Возвращает (причина, список маркеров).
-    """
+    """Описывает маркеры страницы без вывода её содержимого."""
     text = (body or b"").decode("utf-8", "replace").lower()
     found = [name for name, marks in _HTML_MARKERS if any(m in text for m in marks)]
-    title = _title_of(body)
-    server = (headers.get("Server") if headers else "") or ""
-    cf_ray = ""
-    if headers:
-        try:                                    # CF-Ray есть только у ответов Cloudflare
-            cf_ray = headers.get("cf-ray", "") or ""
-        except Exception:
-            cf_ray = ""
-    is_html = not text.strip() or text.lstrip()[:1] == "<" or "<html" in text[:2000]
-    if not found and status is not None and status >= 400 and is_html \
-            and ("cloudflare" in server.lower() or cf_ray):
-        # Server: cloudflare / cf-ray бывают и у успешных ответов (весь OpenAI за Cloudflare),
-        # поэтому вывод «отказала edge-защита» допустим только для ошибочного статуса.
-        found = ["edge/cloudflare"]
+    title = bool(_title_of(body))
     if not text.strip() and not found:
         return "пустое тело ответа", found
     if "edge/cloudflare" in found:
         m = re.search(r"error code:?\s*(\d{3,4})|cloudflare\s*(?:error\s*)?(\d{3,4})", text)
         code = next((g for g in (m.groups() if m else ()) if g), "")
-        reason = "запрос отклонён edge-защитой хоста (Cloudflare) до приложения"
+        reason = "страница с маркерами, связанными с edge-защитой (Cloudflare)"
         if code:
             reason += f", код {code}"
         if title:
-            reason += f", заголовок страницы: «{title}»"
-        if not text.strip():
-            reason += " (тело пустое — страница-заглушка не отдана целиком)"
-        if cf_ray:
-            reason += f", cf-ray {cf_ray.split('-')[0][:24]}"
+            reason += ", заголовок страницы присутствует"
         return reason, found
     if "region" in found:
-        reason = "ограничение региона/VPN на стороне сервиса"
+        reason = "страница содержит упоминание ограничения региона/VPN"
         if title:
-            reason += f", заголовок страницы: «{title}»"
+            reason += ", заголовок страницы присутствует"
         return reason, found
     if "nextauth" in found or "auth.openai" in found:
         reason = "страница приложения авторизации без машинной причины отказа"
         if title:
-            reason += f", заголовок страницы: «{title}»"
+            reason += ", заголовок страницы присутствует"
         return reason, found
-    reason = ("получена HTML-страница без распознанных маркеров причины"
-              + (f" (Server: {server[:24]})"
-                 if server.strip() and server.strip() != "-" and (status is None or status >= 400)
-                 else ""))
+    reason = "получена HTML-страница без распознанных маркеров причины"
     if title:
-        reason += f", заголовок страницы: «{title}»"
+        reason += ", заголовок страницы присутствует"
     return reason, found
 
 
@@ -266,8 +229,8 @@ def _category_for(status: int, data, markers: list[str]) -> str:
         return CAT_RATE
     if status >= 500:
         return CAT_SERVER
-    if status == 200:
-        if isinstance(data, dict) and isinstance(data.get("csrfToken"), str) \
+    if 200 <= status < 300:
+        if status == 200 and isinstance(data, dict) and isinstance(data.get("csrfToken"), str) \
                 and data["csrfToken"].strip():
             return CAT_OK
         return CAT_FORMAT
@@ -276,18 +239,7 @@ def _category_for(status: int, data, markers: list[str]) -> str:
 
 def _hint_for(cat: str) -> str:
     if cat == CAT_ACCESS:
-        hint = ("Доступ запрещён ДО проверки пароля и 2FA: запрос отклонён защитой хоста или "
-                "сервисом. Автоматические повторы приостановлены.")
-        if not OPENAI_PROXY:
-            hint += (" Если сервер стоит в регионе, закрытом для OpenAI (для chatgpt.com это, "
-                     "в частности, РФ/Иран/Китай), задайте OPENAI_PROXY в .env — HTTP/SOCKS5 "
-                     "прокси из разрешённого региона, после чего выполните /proxy для проверки.")
-        else:
-            hint += (f" Прокси задан (OPENAI_PROXY={_proxy_label()}): он не применён к этому "
-                     "запросу либо сам заблокирован — выполните /proxy, чтобы увидеть, чем "
-                     "отвечают прямой путь и путь через прокси.")
-        hint += " При повторении передайте время и ID в поддержку."
-        return hint
+        return "Сервис отказал в доступе. Проверьте сетевой путь (/proxy, OPENAI_PROXY)."
     if cat == CAT_RATE:
         return "Лимит запросов: попытки приостановлены до сброса лимита."
     if cat == CAT_SERVER:
@@ -295,8 +247,7 @@ def _hint_for(cat: str) -> str:
     if cat == CAT_NETWORK:
         return "Сетевая ошибка: выполнено ограниченное число повторов с паузой, далее честный отказ."
     if cat == CAT_FORMAT:
-        return ("Ответ получен, но CSRF-токен не извлечён: формат потока изменён или ответ "
-                "не принадлежит сервису. Повторы бессмысленны.")
+        return "Ответ не содержит ожидаемых данных. Причина не установлена."
     return "Проверьте доступность сервиса и передайте время и ID в поддержку."
 
 
@@ -333,8 +284,7 @@ def _error_detail(status: int, headers, raw: bytes) -> tuple[str, str, list[str]
 def _edge_block_set(reason: str) -> None:
     _EDGE_BLOCK["until"] = time.time() + EDGE_COOLDOWN_SECONDS
     _EDGE_BLOCK["reason"] = _redact(reason)[:200]
-    log.warning("openai edge block: автоповторы входа приостановлены на %d с (%s)",
-                EDGE_COOLDOWN_SECONDS, _EDGE_BLOCK["reason"])
+    log.warning("openai: автоповторы входа приостановлены на %d с", EDGE_COOLDOWN_SECONDS)
 
 
 def edge_cooldown_active() -> bool:
@@ -346,7 +296,7 @@ def reset_edge_cooldown() -> None:
 
 
 def _cooldown_text() -> str:
-    return (f"вход приостановлен: edge-защита хоста ранее отклонила запрос "
+    return (f"вход приостановлен: ранее получен отказ доступа "
             f"({_EDGE_BLOCK['reason']}); автоповторы отключены до {_utc_stamp(_EDGE_BLOCK['until'])}. "
             f"Обновите session-token (/token) или закройте сессии вручную; "
             f"принудительная одиночная попытка — /revoke <email>.")
@@ -472,7 +422,7 @@ async def _request(session, method: str, url: str, *, retries: int = MAX_TRANSIE
         try:
             r = await session.request(method, url, **kw)
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-            err = f"{type(e).__name__}: {e}"
+            err = type(e).__name__
             name = type(e).__name__.lower()
             if OPENAI_PROXY and ("proxy" in name or "connector" in name or "timeout" in name):
                 # без этого «proxy is dead» выглядит как блокировка OpenAI
@@ -494,8 +444,8 @@ async def _request(session, method: str, url: str, *, retries: int = MAX_TRANSIE
             elif r is not None:
                 r.release()
             pause = min(pause, 2.0 * (2 ** attempt))
-            log.warning("openai http: повтор %d/%d через %.0f с (%s %s -> %s)",
-                        attempt + 1, retries, pause, method, yarl.URL(url).path, cat)
+            log.warning("openai http: повтор %d/%d через %.0f с (%s -> %s)",
+                        attempt + 1, retries, pause, method, cat)
             await asyncio.sleep(pause)
             continue
         if r is not None:
@@ -533,107 +483,54 @@ def _headers(session_token: str, access_token: str = "") -> dict:
 
 
 async def _session_alive(session, session_token: str) -> tuple[bool | None, str]:
-    """True — сессия жива, False — мертва, None — не удалось определить (Cloudflare и т.п.)."""
+    """True — активность подтверждена, None — состояние неизвестно."""
     try:
         async with session.get(f"{CHATGPT_BASE}/api/auth/session",
                                headers=_headers(session_token), timeout=_timeout()) as r:
-            if r.status == 403:
-                # Cloudflare не пускает: считать сессию «мёртвой» нельзя — проверка неопределённа
-                return None, "HTTP 403 (Cloudflare)"
             if r.status != 200:
-                return None, f"HTTP {r.status}"
-            data = await r.json(content_type=None)
-            if isinstance(data, dict) and data.get("accessToken"):
+                return None, f"HTTP {r.status} [{_category_for(r.status, None, [])}]"
+            if r.content_type != "application/json":
+                return None, "HTTP 200 [format]: ожидался JSON"
+            data = await r.json()
+            token = data.get("accessToken") if isinstance(data, dict) else None
+            if isinstance(token, str) and token.strip():
                 return True, "accessToken issued"
-            return False, "empty session"
+            return None, "HTTP 200 [format]: активность сессии не подтверждена"
+    except ValueError:
+        return None, "HTTP 200 [format]: некорректный JSON"
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        return None, f"[network] {type(e).__name__}"
     except Exception as e:
         return None, f"{type(e).__name__}"
 
 
+LOGOUT_GUIDE = ("Автоматический отзыв не выполнялся. "
+                "В ChatGPT откройте Settings → Security → Active sessions → Log out all. "
+                "Завершение может занять до 30 минут. Проверьте активные сессии.")
+
+
+def session_logout_notice(session_token: str = "") -> str:
+    """Сохранённая cookie не доказывает актуальность сессии.
+
+    >>> "не задан" in session_logout_notice("  ")
+    True
+    >>> "test-secret" not in session_logout_notice("test-secret")
+    True
+    >>> asyncio.run(revoke_all_sessions("test-secret"))[0]
+    False
+    >>> asyncio.run(login_and_revoke_all("test", "dummy", force=True))[0]
+    False
+    """
+    state = ("Актуальность сохранённой сессии неизвестна"
+             if (session_token or "").strip() else "session-token не задан")
+    return state + ". " + LOGOUT_GUIDE
+
+
 async def revoke_all_sessions(session_token: str) -> tuple[bool, str]:
-    """
-    Пытается завершить ВСЕ сессии аккаунта ChatGPT.
-    Возвращает (успех, подробности для лога/админа).
-    """
-    if not session_token:
-        return False, "session-token аккаунта не задан"
-    details = [f"сеть: {_network_label()}"]
-    try:
-        connector = _make_connector()
-    except ProxyConfigError as e:
-        return False, f"отзыв не выполнялся: {e}"
-    try:
-        async with aiohttp.ClientSession(headers={"User-Agent": UA},
-                                         connector=connector) as s:
-            alive, why = await _session_alive(s, session_token)
-            if alive is False:
-                # Мёртвый токен продавца НЕ означает, что сессия покупателя тоже закрыта.
-                return False, f"session-token недействителен ({why}) — отозвать сессии автоматически нельзя"
-            access_token = ""
-            if alive:
-                try:
-                    async with s.get(f"{CHATGPT_BASE}/api/auth/session",
-                                     headers=_headers(session_token),
-                                     timeout=_timeout()) as r:
-                        data = await r.json(content_type=None)
-                        access_token = (data or {}).get("accessToken", "")
-                except Exception:
-                    pass
-            for url in OPENAI_LOGOUT_ENDPOINTS:
-                try:
-                    async with s.post(url, headers=_headers(session_token, access_token),
-                                      json={}, timeout=_timeout()) as r:
-                        details.append(f"{url} -> {r.status}")
-                        if r.status in (200, 201, 202, 204):
-                            alive_after, why = await _session_alive(s, session_token)
-                            if alive_after is False:
-                                return True, "; ".join(details) + f"; проверка: {why}"
-                            if alive_after is None:
-                                # Эндпоинт ответил успехом, но проверка убита edge-блокировкой:
-                                # успех НЕ подтверждён (HTTP 403 не считается завершением операции).
-                                return False, "; ".join(details) + \
-                                    f"; проверка неопределённа ({why}) — отзыв НЕ подтверждён"
-                except Exception as e:
-                    details.append(f"{url} -> {type(e).__name__}")
-            # запасной путь: NextAuth-логаут текущей сессии (не все устройства).
-            # NextAuth принимает csrfToken в form-urlencoded теле — JSON-тело
-            # приводило к гарантированному CSRF-отказу этого шага.
-            try:
-                async with s.get(f"{CHATGPT_BASE}/api/auth/csrf", headers=_headers(session_token),
-                                 timeout=_timeout()) as r:
-                    csrf, csrf_err = await _csrf_result(r)
-                if csrf_err:
-                    details.append("next-auth csrf -> " + csrf_err.split(". ")[0])
-                if csrf:
-                    async with s.post(f"{CHATGPT_BASE}/api/auth/logout",
-                                      headers=_headers(session_token),
-                                      data={"csrfToken": csrf, "callbackUrl": f"{CHATGPT_BASE}/"},
-                                      timeout=_timeout()) as r:
-                        details.append(f"next-auth logout -> {r.status}")
-            except Exception as e:
-                details.append(f"next-auth logout -> {type(e).__name__}")
-            alive_after, why = await _session_alive(s, session_token)
-            if alive_after is False:
-                return True, "; ".join(details) + f"; проверка: {why}"
-            if alive_after is None:
-                return False, "; ".join(details) + \
-                    f"; проверка неопределённа ({why}) — отзыв НЕ подтверждён"
-            return False, "; ".join(details) + f"; сессия жива ({why})"
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
+    """Совместимость со старыми вызовами. Выход на одном устройстве недостаточен."""
+    return False, session_logout_notice(session_token)
 
 
-# ---------------- Вход по логину/паролю (отзыв-фолбэк) ----------------
-#
-# Сценарий из жизни: покупатель после выдачи данных завершает ВСЕ сессии аккаунта
-# («выйти со всех устройств»), включая сессию владельца, а свою сохраняет.
-# Сохранённый session-token умирает вместе с сессией владельца, и отзыв по нему
-# невозможен. Ответ бота: под конец аренды он ВХОДИТ в аккаунт заново по логину и
-# паролю (при запросе — код 2FA считается из TOTP-ключа, либо код из письма
-# забирается по IMAP), получает СВЕЖИЙ __Secure-next-auth.session-token и уже им
-# вызывает «выйти со всех устройств». Так покупатель гарантированно выкидывается,
-# даже если первоначальный токен был убит или его никогда не было.
-#
 # Поток NextAuth/auth.openai.com приватный и может меняться — все шаги best-effort
 # с честными текстами ошибок: недоподтверждённый отказ важнее ложного успеха.
 # Если прекратить доступ не удалось ничем, что можно подтвердить, engine помещает
@@ -688,7 +585,7 @@ async def _csrf_result(r, arm_cooldown: bool = True):
             # даже если страница (Turnstile / русская «Доступ запрещён») ничего не сообщает
             reason, markers = _html_diagnosis(body, r.headers, r.status)
         elif data is None and mime not in ("application/json", "application/problem+json"):
-            reason = _redact(body.decode("utf-8", "replace")[:200]) or reason
+            reason = "ответ не содержит JSON"
 
     if isinstance(data, dict):
         token = data.get("csrfToken")
@@ -714,7 +611,7 @@ async def _csrf_result(r, arm_cooldown: bool = True):
     msg = (f"csrf: HTTP {r.status} [{cat}] — {reason}. {_utc_stamp()}, {_meta_str(meta)}"
            + (f", маркеры={','.join(markers)}" if markers else "")
            + f". {_hint_for(cat)}")
-    log.warning("openai diag: %s", _redact(msg))
+    log.warning("openai diag: csrf HTTP %s [%s]", r.status, cat)
     return "", msg
 
 
@@ -799,6 +696,21 @@ async def _follow_chain(session, url: str, max_hops: int = 8) -> str:
     return url
 
 
+def _missing_oauth(step, meta):
+    return (f"{step}: HTTP {meta['status']} [format] — ticket/callback не найдены "
+            f"в полученных данных, {_meta_str(meta)}. Причина не установлена.")
+
+
+def _oauth_failure(step, status, headers, raw, meta):
+    reason, cat, markers = _error_detail(status, headers, raw)
+    if cat == CAT_ACCESS and ("edge/cloudflare" in markers or "region" in markers):
+        _edge_block_set(f"{step} HTTP {status}")
+    if not markers:
+        reason = "запрос отклонён"
+    return (f"{step}: HTTP {status} [{cat}] — {reason}, {_meta_str(meta)}"
+            + (f", маркеры={','.join(markers)}" if markers else "") + f". {_hint_for(cat)}")
+
+
 async def _nextauth_entry(s) -> tuple[str, str, list[str], str, str]:
     """
     Основной вход NextAuth: CSRF → signin/openai → цепочка редиректов до ticket/callback.
@@ -836,9 +748,11 @@ async def _nextauth_entry(s) -> tuple[str, str, list[str], str, str]:
     authorize = url
     details.append("signin/openai → oauth")
     ticket, callback = "", ""
+    visited = set()
     for _ in range(8):
-        if not url:
-            break
+        if not url or url in visited:
+            return "", "", details, "цепочка oauth [format]: пустой или повторный URL", authorize
+        visited.add(url)
         cb = _callback_re().search(url)
         if cb:
             callback = cb.group(0)
@@ -856,6 +770,8 @@ async def _nextauth_entry(s) -> tuple[str, str, list[str], str, str]:
             status, headers = r.status, dict(r.headers)
             final_url = str(r.url)
             meta = _safe_meta(r, len(raw))
+        if status >= 400:
+            return "", "", details, _oauth_failure("цепочка oauth", status, headers, raw, meta), authorize
         cb = _callback_re().search(body) or _callback_re().search(url)
         if cb:
             callback = cb.group(0)
@@ -868,25 +784,11 @@ async def _nextauth_entry(s) -> tuple[str, str, list[str], str, str]:
             loc = headers.get("Location", "")
             url = _next_url(final_url, loc)
             continue
-        if status < 400 and raw.lstrip()[:1] == b"<":
-            # Страница входа получена, но ticket в разметке не найден: auth.openai.com
-            # перешёл на SPA-экран, где ticket отдаётся внутренним API. Это смена потока
-            # (format), а НЕ блокировка: кулдаун edge-защиты не включаем.
-            return ticket, callback, details, (
-                f"цепочка oauth: HTTP {status} [format] — экран входа получен, но ticket "
-                f"в разметке не найден (поток авторизации OpenAI изменён), {_meta_str(meta)}. "
-                "Автоматический вход сейчас невозможен: обновите session-token (/token) "
-                "или закройте сессии вручную (chatgpt.com → Settings → Security)."), authorize
-        # цепочка оборвалась на ошибочном ответе — ставим диагноз вместо «пусто»
-        if status >= 400 or raw.lstrip()[:1] == b"<":
-            reason, cat, markers = _error_detail(status, headers, raw)
-            if cat == CAT_ACCESS and ("edge/cloudflare" in markers or "region" in markers):
-                _edge_block_set(f"цепочка oauth HTTP {status}: {reason}")
-            return ticket, callback, details, _redact(
-                f"цепочка oauth: HTTP {status} [{cat}] — {reason}, {_meta_str(meta)}"
-                + (f", маркеры={','.join(markers)}" if markers else "")
-                + f". {_hint_for(cat)}"), authorize
+        if not ticket:
+            return "", "", details, _missing_oauth("цепочка oauth", meta), authorize
         break
+    if not ticket and not callback:
+        return "", "", details, "цепочка oauth [format]: нет ticket/callback", authorize
     return ticket, callback, details, "", authorize
 
 
@@ -913,9 +815,11 @@ async def _oauth_entry(s, authorize_url: str = "") -> tuple[str, str, str]:
     # точный URL, который только что выдал сам chatgpt.com, надёжнее собранного вручную
     url = authorize_url or str(yarl.URL(f"{AUTH_BASE}/oauth/authorize").with_query(params))
     detail = "oauth/authorize → "
+    visited = set()
     for _ in range(8):
-        if not url:
+        if not url or url in visited:
             break
+        visited.add(url)
         r, cat, err = await _request(s, "GET", url, allow_redirects=False)
         if r is None:
             return "", "", detail + f"{err} [{CAT_NETWORK}] ({_network_label()})"
@@ -927,6 +831,8 @@ async def _oauth_entry(s, authorize_url: str = "") -> tuple[str, str, str]:
             status, headers = r.status, dict(r.headers)
             meta = _safe_meta(r, len(raw))
         body = raw.decode("utf-8", "replace")
+        if status >= 400:
+            return "", "", _oauth_failure("oauth/authorize", status, headers, raw, meta) + " — резервный вход не дал ticket/callback"
         cb = _callback_re().search(loc) or _callback_re().search(body)
         if cb:
             return "", cb.group(0), detail + "callback"
@@ -936,27 +842,8 @@ async def _oauth_entry(s, authorize_url: str = "") -> tuple[str, str, str]:
         if status in (301, 302, 303, 307, 308):
             url = _next_url(str(r.url), loc)
             continue
-        if status < 400 and raw.lstrip()[:1] == b"<":
-            # дошли до экрана входа: auth.openai.com теперь отдаёт SPA, ticket отдаётся
-            # внутренним API и в HTML его нет — это смена потока, а не блокировка
-            return "", "", (detail + f"HTTP {status} [format]: экран входа получен, но ticket/"
-                                     "callback в разметке не найдены (поток авторизации OpenAI "
-                                     f"изменён), {_meta_str(meta)}. Автоматический вход сейчас "
-                                     "невозможен: обновите session-token (/token) или закройте "
-                                     "сессии вручную (chatgpt.com → Settings → Security).")
-        # Молча вернуть «HTTP 403» нельзя: ставим диагноз по телу и заголовкам, как
-        # на шаге csrf, иначе админ видит «причина не установлена» на резервном пути.
-        if status >= 400 or raw.lstrip()[:1] == b"<":
-            reason, cat, markers = _error_detail(status, headers, raw)
-            if cat == CAT_ACCESS and ("edge/cloudflare" in markers or "region" in markers):
-                _edge_block_set(f"oauth/authorize HTTP {status}: {reason}")
-            return "", "", _redact(
-                detail + f"HTTP {status} [{cat}]: {reason} — резервный вход не дал ticket/callback"
-                + (f", маркеры={','.join(markers)}" if markers else "")
-                + f", {_meta_str(meta)}. {_hint_for(cat)}")
-        return "", "", detail + f"HTTP {status} [{_category_for(status, None, [])}]: " \
-                                "резервный вход не дал ticket/callback"
-    return "", "", detail + "цепочка прервана: ticket/callback не найдены"
+        return "", "", _missing_oauth("oauth/authorize", meta)
+    return "", "", detail + "[format]: цепочка прервана, нет ticket/callback"
 
 
 async def login_get_session_token(email_addr: str, password: str, totp_secret: str = "",
@@ -985,12 +872,12 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
                                          cookie_jar=aiohttp.CookieJar(unsafe=True),
                                          connector=connector) as s:
             # 1) Точка входа: NextAuth (CSRF + signin + цепочка). При отказе доступа
-            #    (edge 403 HTML) или ошибке формата (поток изменён) — резервный вход
+            #    (edge 403 HTML) — резервный вход
             #    через официально поддерживаемый OAuth authorize на auth.openai.com.
             ticket, callback = "", ""
             t1, c1, d1, e1, authorize = await _nextauth_entry(s)
             details.extend(d1)
-            if e1 and ("[access]" in e1 or "[format]" in e1):
+            if e1 and not authorize and "[access]" in e1:
                 t2, c2, d2 = await _oauth_entry(s, authorize)
                 details.append("резервный вход oauth/authorize: " + d2)
                 ticket, callback = t2, c2
@@ -1001,7 +888,7 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
             else:
                 ticket, callback = t1, c1
             if not ticket and not callback:
-                return "", "; ".join(details) + " | не нашли ticket экрана входа (поток изменён?)"
+                return "", "; ".join(details) + " | не нашли ticket экрана входа [format]"
 
             # 3) Логин/пароль
             if ticket:
@@ -1012,7 +899,7 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
                 details.append(f"email_password → HTTP {r.status}")
                 data = await _safe_json(r)
                 if r.status >= 400:
-                    return "", "; ".join(details) + f" | отказ при вводе пароля: {_err_text(data)}"
+                    return "", "; ".join(details) + f" | ответ при входе [{_category_for(r.status, None, [])}]"
                 m = _TICKET_RE.search(r.headers.get("Location", ""))
                 if m:
                     ticket = m.group(1)
@@ -1083,19 +970,15 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
 
             # 4) Завершение входа: NextAuth callback устанавливает cookie сессии
             if not callback:
-                return "", "; ".join(details) + " | вход не доведён до callback (поток изменён?)"
+                return "", "; ".join(details) + " | вход не доведён до callback [format]"
             r, _cat, err = await _request(s, "GET", callback, allow_redirects=True, retries=0,
                                           timeout=_timeout())
             if r is None:
                 return "", "; ".join(details) + f" | callback: {err} [{CAT_NETWORK}]"
             async with r:
                 details.append(f"callback → HTTP {r.status}")
-                if r.status in (401, 403):
-                    # сессию с этой сети получить нельзя: честно отказываемся, повторы стоп
-                    _edge_block_set(f"callback HTTP {r.status}")
-                    return "", "; ".join(details) + \
-                        (" | callback отклонён защитой хоста: завершить вход с этой сети "
-                         "невозможно, session-token не получен (повторы приостановлены)")
+                if r.status >= 400:
+                    return "", "; ".join(details) + f" [{_category_for(r.status, None, [])}]"
             token = _session_token_from_jar(s)
             if not token:
                 return "", "; ".join(details) + " | session-token cookie не установлен"
@@ -1103,28 +986,18 @@ async def login_get_session_token(email_addr: str, password: str, totp_secret: s
             # 5) Честная проверка живости выданной сессии
             alive, why = await _session_alive(s, token)
             if alive is not True:
-                return "", "; ".join(details) + f" | токен выдан, но не живой ({why})"
+                return "", "; ".join(details) + f" | активность выданной сессии не подтверждена ({why})"
             return token, "; ".join(details) + " | вход подтверждён"
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        return "", f"вход [network]: {type(e).__name__}"
     except Exception as e:
-        return "", f"исключение при входе: {type(e).__name__}: {e}"
+        return "", f"исключение при входе: {type(e).__name__}"
 
 
 async def login_and_revoke_all(email_addr: str, password: str, totp_secret: str = "",
                                get_email_code=None, force: bool = False) -> tuple[bool, str]:
-    """
-    «Система входа под конец сессии»: заходим в аккаунт по логину/паролю и свежим
-    токеном закрываем ВСЕ сессии, включая сохранённую покупателем.
-    Возвращает (подтверждён_ли_отзыв, детали).
-    force=True — одна попытка независимо от кулдауна edge-блокировки (ручной /revoke).
-    """
-    token, detail = await login_get_session_token(email_addr, password, totp_secret,
-                                                  get_email_code, force=force)
-    if not token:
-        return False, f"вход не выполнен: {detail}"
-    ok, rev_detail = await revoke_all_sessions(token)
-    if ok:
-        return True, f"{detail}; отзыв всех сессий: {rev_detail}"
-    return False, f"{detail}; но отзыв не подтверждён: {rev_detail}"
+    """Вход в новую сессию не подтверждает завершение остальных."""
+    return False, "Отзыв всех сессий не подтверждён. " + LOGOUT_GUIDE
 
 
 # ---------------- Тексты сообщений (FunPay — обычный текст) ----------------
