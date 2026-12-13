@@ -42,8 +42,7 @@ if [ ! -f .env ]; then
   echo "[3/4] Создан .env из примера — заполните FUNPAY_GOLDEN_KEY и FUNPAY_USER_AGENT!"
 fi
 if [ ! -f accounts.txt ]; then
-  cp accounts.example.txt accounts.txt
-  echo "[4/4] Создан accounts.txt из примера — добавьте аккаунты ChatGPT!"
+  touch accounts.txt
 fi
 
 if ! "$VPY" - <<'PYEOF' >/dev/null 2>&1

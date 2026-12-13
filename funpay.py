@@ -10,7 +10,8 @@ import time
 from datetime import datetime
 from html import escape
 
-from FunPayAPI import Account, Runner, enums
+from FunPayAPI import Runner, enums
+from funpay_session import Account
 
 import db
 from config import (
@@ -45,17 +46,18 @@ class FunPayWorker(threading.Thread):
     def send(self, chat_id: int | str, text: str) -> bool:
         if not chat_id:
             return False
-        for attempt in range(3):
-            try:
-                if self.account is None:
-                    raise RuntimeError("аккаунт FunPay не инициализирован")
-                self.account.send_message(chat_id, text)
-                return True
-            except Exception as e:
-                log.warning("send_message(%s) попытка %s: %s", chat_id, attempt + 1, e)
-                time.sleep(3 * (attempt + 1))
-        self.notify_admin(f"❗ Не удалось отправить сообщение в чат FunPay {chat_id}. "
-                          f"Текст: {escape(text[:300])}")
+        # A failed response parse can occur after the server saved the message.
+        # Never replay a POST with an unknown outcome or log the message body.
+        try:
+            if self.account is None:
+                raise RuntimeError("FunPay offline")
+            self.account.send_message(chat_id, text)
+            return True
+        except Exception as exc:
+            log.warning("FunPay chat %s: delivery unconfirmed (%s)",
+                        chat_id, type(exc).__name__)
+            self.notify_admin(f"⚠️ FunPay не подтвердил отправку в чат {chat_id}. "
+                              "Проверьте чат перед ручной отправкой.")
         return False
 
     def resolve_chat(self, buyer_username: str) -> int:
@@ -130,7 +132,7 @@ class FunPayWorker(threading.Thread):
                         break
                     self.last_ok = time.time()
                     try:
-                        self._handle(event)
+                        self._handle_event(event)
                     except Exception:
                         log.exception("Ошибка обработки события %s", event.type)
             except Exception as e:
@@ -146,7 +148,7 @@ class FunPayWorker(threading.Thread):
                                       f"Переподключение каждые 20 с. Проверьте golden_key и User-Agent.")
                 time.sleep(20)
 
-    def _handle(self, event):
+    def _handle_event(self, event):
         et = event.type
         if et is enums.EventTypes.NEW_ORDER:
             order = event.order

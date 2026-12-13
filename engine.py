@@ -41,13 +41,7 @@ def fmt_ends(ts: float) -> str:
     return datetime.fromtimestamp(ts, _tz()).strftime("%d.%m %H:%M") + " " + tz_label()
 
 
-def fmt_left(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    h, rem = divmod(seconds, 3600)
-    m, _ = divmod(rem, 60)
-    if h:
-        return f"{h} ч {m} мин"
-    return f"{m} мин"
+from time_display import fmt_left
 
 
 def parse_hours(description: str, amount: int = 1) -> float | None:
@@ -305,9 +299,8 @@ class RentalEngine:
         rental = db.rental_by_order(oid)
         if not self._deliver(rental, account):
             self.notify_admin(f"⚠️ Заказ <a href='https://funpay.com/orders/{oid}/'>#{oid}</a> "
-                              f"({escape(buyer_name)}): аккаунт {escape(account['email'])} выдан, "
-                              f"но сообщение с данными НЕ дошло до чата FunPay. "
-                              f"Повторите отправку: /resend {oid} (или завершите аренду: /end {oid}).")
+                              f"доставка не подтверждена. Проверьте чат FunPay. "
+                              f"Только если сообщения нет, используйте /resend {oid}.")
         code_mode = self._code_mode(account)
         code_note = {
             "totp": " Код 2FA выдам покупателю один раз по слову «код».",

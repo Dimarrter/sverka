@@ -5,11 +5,15 @@ FastGoMarket · FunPay-автовыдача аренды ChatGPT Plus + Telegram
 Что делает бот:
   * слушает FunPay (FunPayAPI): новый оплаченный заказ аренды -> мгновенная выдача
     логина/пароля (или cookie-сессии) в чат покупателя и запуск таймера;
-  * команда «код» в чате FunPay -> одноразовая выдача кода входа из почты аккаунта;
+  * команда «код» в чате FunPay -> ОДНОРАЗОВАЯ выдача кода входа в ChatGPT/Codex:
+      - аккаунт с 2FA: код считается ботом по ключу из строки
+        email|пароль_от_chatgpt|ключ_для_2fa.cn (TOTP, RFC 6238, см. totp.py);
+      - аккаунт без 2FA: код достаётся из письма OpenAI по IMAP;
   * за N минут до конца — предупреждение; в конце — отзыв всех сессий ChatGPT
     («выйти со всех устройств») и сообщение «аренда окончена» в чат FunPay;
   * возврат заказа -> досрочное завершение с отзывом доступа;
-  * Telegram (необязательно): каталог, учёт аккаунтов, ручные команды админа.
+  * Telegram (необязательно): каталог, учёт аккаунтов, ручные команды админа
+    (/addacc, /totp, /token, /rotate, /code, /end, /deliver, /resend, /stats…).
 
 Запуск: python bot.py  (настройки в .env / .enc, список аккаунтов в accounts.txt).
 """
@@ -34,9 +38,11 @@ from config import (
     FUNPAY_USER_AGENT, TELEGRAM_PROXY, WARN_BEFORE_MINUTES,
 )
 from funpay import FunPayWorker
+from runner_diagnostic import RunnerDiagnostic
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("bot")
+logging.getLogger("FunPayAPI.runner").addFilter(RunnerDiagnostic())
 
 # ---------------- уведомления админу ----------------
 
@@ -541,11 +547,15 @@ async def rental_watcher():
 
 async def main():
     global _loop
+    if not FUNPAY_GOLDEN_KEY:
+        raise SystemExit("Запуск остановлен: FUNPAY_GOLDEN_KEY не задан.")
     db.init_db()
+    examples = {"example@gmail.com", "codex@mail.ru", "example@mail.ru", "example2@gmail.com"}
+    data = ACCOUNTS_FILE.read_text(encoding="utf-8-sig").lower() if ACCOUNTS_FILE.is_file() else ""
+    if any(email in data or db.account_by_email(email) for email in examples):
+        raise SystemExit("Запуск остановлен: в файле или базе есть демонстрационные аккаунты. Проверьте оба источника.")
     added, updated = engine_mod.RentalEngine.import_accounts_file(ACCOUNTS_FILE)
     log.info("Аккаунты: +%s новых, %s обновлено. Свободно: %s", added, updated, db.free_accounts_count())
-    if not FUNPAY_GOLDEN_KEY:
-        log.error("FUNPAY_GOLDEN_KEY не задан — автовыдача работать не будет. Заполните .env!")
     _loop = asyncio.get_running_loop()
     worker.start()
     if bot is not None:
@@ -569,6 +579,21 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        from contextlib import ExitStack
+        import sys
+
+        with ExitStack() as cleanup:
+            if sys.platform == "win32":
+                import ctypes
+                set_state = ctypes.windll.kernel32.SetThreadExecutionState
+                set_state.argtypes = [ctypes.c_uint]
+                set_state.restype = ctypes.c_uint
+                continuous = 0x80000000
+                system_required = 0x00000001
+                if set_state(continuous | system_required):
+                    cleanup.callback(set_state, continuous)
+                else:
+                    log.warning("Windows denied the request to prevent idle sleep")
+            asyncio.run(main())
     except KeyboardInterrupt:
         pass

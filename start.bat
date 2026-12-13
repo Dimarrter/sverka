@@ -60,8 +60,7 @@ if not exist ".env" (
     echo [3/4] Создан .env из примера — заполните FUNPAY_GOLDEN_KEY и FUNPAY_USER_AGENT!
 )
 if not exist "accounts.txt" (
-    copy /y "accounts.example.txt" "accounts.txt" >nul
-    echo [4/4] Создан accounts.txt из примера — добавьте аккаунты ChatGPT!
+    type nul > "accounts.txt"
 )
 
 "%VPY%" -c "import os; from dotenv import load_dotenv; load_dotenv('.enc'); load_dotenv('.env'); raise SystemExit(0 if os.getenv('FUNPAY_GOLDEN_KEY','').strip() else 1)" >nul 2>nul
