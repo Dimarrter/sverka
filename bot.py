@@ -13,7 +13,7 @@ FastGoMarket · FunPay-автовыдача аренды ChatGPT Plus + Telegram
     («выйти со всех устройств») и сообщение «аренда окончена» в чат FunPay;
   * возврат заказа -> досрочное завершение с отзывом доступа;
   * Telegram (необязательно): каталог, учёт аккаунтов, ручные команды админа
-    (/addacc, /totp, /token, /rotate, /code, /end, /deliver, /resend, /release, /revoke, /stats…).
+    (/addacc, /totp, /token, /rotate, /code, /end, /deliver, /resend, /release, /revoke, /proxy, /stats…).
 
 Запуск: python bot.py  (настройки в .env / .enc, список аккаунтов в accounts.txt).
 """
@@ -32,6 +32,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import db
 import engine as engine_mod
+import openai_auth as oa
 import totp
 from config import (
     ACCOUNTS_FILE, ADMIN_ID, BOT_TOKEN, FUNPAY_GOLDEN_KEY, FUNPAY_POLL_INTERVAL,
@@ -152,7 +153,7 @@ async def screen(page, user, admin):
         if admin:
             rows += [[button("📦 Аккаунты", "stock"), button("＋ Добавить аккаунт", "add")],
                      [button("⏳ Активные аренды", "active"), button("📊 Статистика", "stats")],
-                     [button("📡 Связь с FunPay", "health")]]
+                     [button("📡 Связь с FunPay", "health"), button("🌐 Путь до OpenAI", "openai")]]
     elif page == "help":
         text = ("<b>Помощь с заказом</b>\n\nАренда выдаётся автоматически в чате заказа на FunPay "
                 "сразу после оплаты. Команды в чате: код · время · помощь.\n"
@@ -245,6 +246,9 @@ async def screen(page, user, admin):
                 f"Отзывов сессий: ✅ {s['kicked_ok']} · ⚠️ вручную {s['kick_fail']}"
                 f"\n🚫 В карантине: {s.get('quarantined', 0)} (/release email — снять, /revoke email — отозвать входом)")
         rows = [[button("Обновить", "stats")]]
+    elif page == "openai" and admin:
+        text = escape(await openai_report())
+        rows = [[button("Обновить", "openai"), button("📡 Связь с FunPay", "health")]]
     elif page == "health" and admin:
         last = f"{int(now - worker.last_ok)} с назад" if worker.last_ok else "ещё не было"
         text = (f"<b>📡 Связь с FunPay</b>\n\nСтатус: {escape(worker.status)}\n"
@@ -252,7 +256,8 @@ async def screen(page, user, admin):
                 f"Свободных аккаунтов: {db.free_accounts_count()}\n"
                 f"Заказов в очереди на выдачу: {db.pending_count()}\n"
                 f"Проверка истёкших аренд каждые {FUNPAY_POLL_INTERVAL} с, "
-                f"предупреждение за {WARN_BEFORE_MINUTES} мин.")
+                f"предупреждение за {WARN_BEFORE_MINUTES} мин.\n"
+                f"OpenAI: {escape(oa.network_report())}")
         rows = [[button("Обновить", "health")]]
     elif page == "import" and admin:
         details: list = []
@@ -488,6 +493,25 @@ async def cmd_revoke(m: Message, command: CommandObject):
     await m.answer("Пытаюсь войти и отозвать все сессии…")
     result = await asyncio.to_thread(engine.admin_revoke, email_addr)
     await m.answer(escape(result))
+
+
+@router.message(Command("proxy", "openai"))
+async def cmd_proxy(m: Message, command: CommandObject):
+    """Проверка пути до OpenAI: напрямую и через OPENAI_PROXY (секреты не показываются)."""
+    if not is_admin(m):
+        return
+    await m.answer(escape(await openai_report()))
+
+
+async def openai_report() -> str:
+    """Один сетевой чат-запрос к chatgpt.com — только для админской диагностики."""
+    try:
+        return await asyncio.wait_for(oa.probe_openai(), timeout=90)
+    except asyncio.TimeoutError:
+        return ("Проверка не завершилась за 90 с: ни прямой путь, ни прокси не ответили. "
+                "Сервер не имеет доступа к chatgpt.com — нужен рабочий OPENAI_PROXY.")
+    except Exception as e:
+        return f"Проверка не выполнена: {type(e).__name__}: {e}"
 
 
 @router.message(Command("mode"))

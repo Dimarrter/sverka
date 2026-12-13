@@ -1,0 +1,74 @@
+# Готовый конфиг mihomo (Clash Meta) для бота: локальный прокси с выходом НЕ из РФ.
+# Подписка вида sub.aidenvpn.com/... отдаёт узлы VLESS/Hysteria2 — это НЕ HTTP/SOCKS-прокси,
+# поэтому бот не может использовать ссылку напрямую: её поднимает mihomo на 127.0.0.1:7890.
+#
+# Запуск (Linux):  ./mihomo -d /etc/mihomo
+# Запуск (Windows): mihomo-windows-amd64.exe -d .
+# После запуска в .env бота достаточно строки:  OPENAI_PROXY=http://127.0.0.1:7890
+# Проверка:  /proxy в Telegram (покажет страну выхода) или
+#   python -c "import asyncio,openai_auth as oa;print(asyncio.run(oa.probe_openai()))"
+
+mixed-port: 7890            # один порт = и HTTP, и SOCKS5
+allow-lan: false            # наружу не открываем: на сервере это чужой выход в интернет
+bind-address: "*"
+external-controller: 127.0.0.1:9090
+external-ui: ui
+secret: "замените-на-свой-пароль"
+log-level: warning
+geo-auto-update: true
+geo-update-interval: 48
+
+proxy-providers:
+  aiden:
+    type: http
+    # ВСТАВЬТЕ СЮДА свою ссылку подписки. Токен в ссылке = доступ к аккаунту VPN:
+    # не коммитьте его в публичный репозиторий и не показывайте в чатах.
+    url: "https://sub.aidenvpn.com/ВАШ_ТОКЕН"
+    interval: 86400
+    path: ./providers/aiden.yaml
+    health-check:
+      enable: true
+      url: "https://www.gstatic.com/generate_204"
+      interval: 300
+
+proxy-groups:
+  # Группа «только для OpenAI». В панели (http://127.0.0.1:9090/ui) выберите узел
+  # любой страны КРОМЕ России: 🇱🇹 Литва, 🇸🇪 Швеция, 🇪🇪 Эстония, 🇳🇱 Нидерланды, 🇺🇸 США.
+  - name: OPENAI
+    type: select
+    use:
+      - aiden
+    proxies:
+      - "🇳🇱 Нидерланды-2"
+      - "🇱🇹 Литва"
+      - "🇸🇪 Швеция"
+      - "🇪🇪 Эстония"
+      - "🇺🇸 США-2"
+    url: "https://chatgpt.com/cdn-cgi/trace"
+    interval: 600
+    lazy: false
+
+  # Всё остальное (FunPay, Telegram, почта) идёт напрямую: сервер в РФ, и эти сервисы
+  # оттуда работают, а через чужой VPN-выход FunPay наоборот может кинуть проверку.
+  - name: DIRECT-ONLY
+    type: select
+    proxies:
+      - DIRECT
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+
+# Правила: проксируем только домен OpenAI, остальной трафик бота не трогаем.
+rules:
+  - DOMAIN-SUFFIX,openai.com,OPENAI
+  - DOMAIN-SUFFIX,chatgpt.com,OPENAI
+  - DOMAIN-SUFFIX,oaistatic.com,OPENAI
+  - DOMAIN-SUFFIX,oaiusercontent.com,OPENAI
+  - DOMAIN-SUFFIX,ai.com,OPENAI
+  - GEOIP,LAN,DIRECT,no-resolve
+  - MATCH,DIRECT

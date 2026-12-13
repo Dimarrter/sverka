@@ -5,6 +5,7 @@
 """
 import json
 import os
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -18,9 +19,45 @@ def _bool(name: str, default: str = "1") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on", "да")
 
 
+# Схемы прокси, которые понимает aiohttp / aiohttp-socks.
+PROXY_SCHEMES = ("http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://")
+
+
+def _normalize_proxy(name: str, raw: str | None = None) -> str | None:
+    """
+    Готовит значение переменной вида *_PROXY к использованию:
+      * пустая строка, «none», «off» и комментарии -> None (прямое соединение);
+      * «host:port» без схемы -> «http://host:port» (типовая опечатка в .env);
+      * неизвестная схема или мусор -> None, но в stderr уходит предупреждение:
+        проигнорировать опечатку молча означает запроситься напрямую и получить 403,
+        который выглядит как блокировка сервиса, а не как ошибка в .env.
+    Используется для TELEGRAM_PROXY, FUNPAY_PROXY и OPENAI_PROXY.
+    """
+    value = (raw if raw is not None else os.getenv(name, "")).strip().strip("\"'")
+    if not value or value.lower() in ("none", "off", "no", "0", "false", "выкл"):
+        return None
+    if "://" not in value:
+        if ":" in value:  # host:port / user:pass@host:port
+            value = "http://" + value
+        else:
+            print(f"[config] {name}={value!r}: не похоже на прокси-URL — игнорируем",
+                  file=sys.stderr)
+            return None
+    scheme = value.split("://", 1)[0].lower() + "://"
+    if scheme not in PROXY_SCHEMES:
+        print(f"[config] {name}={value!r}: схема {scheme} не поддерживается "
+              f"(ждём одну из {', '.join(PROXY_SCHEMES)}); запросы уйдут напрямую",
+              file=sys.stderr)
+        return None
+    if not value.split("://", 1)[1]:
+        print(f"[config] {name}={value!r}: пустой адрес прокси — игнорируем", file=sys.stderr)
+        return None
+    return value
+
+
 # --- Telegram (необязательно: без BOT_TOKEN бот работает только на FunPay) ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY") or None
+TELEGRAM_PROXY = _normalize_proxy("TELEGRAM_PROXY")
 ADMIN_ID = int(os.getenv("ADMIN_ID") or os.getenv("ADMIN_IDS", "").split(",")[0].strip() or "0")
 
 # --- FunPay ---
@@ -32,7 +69,7 @@ FUNPAY_USER_AGENT = os.getenv(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/125.0 Safari/537.36",
 )
-FUNPAY_PROXY = os.getenv("FUNPAY_PROXY") or None  # пример: http://user:pass@host:port
+FUNPAY_PROXY = _normalize_proxy("FUNPAY_PROXY")  # пример: http://user:pass@host:port
 FUNPAY_REQUESTS_DELAY = float(os.getenv("FUNPAY_REQUESTS_DELAY", "6"))  # пауза между запросами Runner'а
 FUNPAY_POLL_INTERVAL = int(os.getenv("FUNPAY_POLL_INTERVAL", "15"))  # секунд между проверками истёкших аренд
 
@@ -89,10 +126,13 @@ OPENAI_LOGOUT_ENDPOINTS = json.loads(os.getenv("OPENAI_LOGOUT_ENDPOINTS", json.d
     "https://auth.openai.com/api/accounts/sessions/logout_all",
 ])))
 # Прокси для запросов к OpenAI (chatgpt.com / auth.openai.com).
-# Нужен, если IP сервера бота заблокирован edge-защитой (Cloudflare 403).
+# Нужен, если IP сервера бота заблокирован edge-защитой (Cloudflare 403) или
+# сервис недоступен из региона сервера (например, сервер в РФ).
 # Поддерживаются HTTP(S) и SOCKS5: http://user:pass@host:port или socks5://user:pass@host:port
 # Пустое значение = без прокси (прямое соединение).
-OPENAI_PROXY = os.getenv("OPENAI_PROXY") or None)
+OPENAI_PROXY = _normalize_proxy("OPENAI_PROXY")
+# Таймаут одного шага входа/отзыва (сек). Через дальний прокси лучше чуть больше.
+OPENAI_TIMEOUT = int(os.getenv("OPENAI_TIMEOUT", "25"))
 
 # --- Тестовый/короткий лот: длительность В СЕКУНДАХ по названию ---
 # Ключ — точное совпадение (или единственный подстроковый хит) названия заказа в

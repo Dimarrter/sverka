@@ -56,6 +56,12 @@ then
   echo "[!] FUNPAY_GOLDEN_KEY не заполнен — автовыдача работать не будет. Откройте .env и впишите golden_key."
 fi
 
+# проверка пути до OpenAI (прокси + страна выхода): ./start.sh proxy
+if [ "${1:-}" = "proxy" ]; then
+  ensure_venv
+  exec "$VPY" proxy_check.py
+fi
+
 if [ "${1:-}" = "test" ]; then
   echo
   echo "=== Смоук-тесты ==="

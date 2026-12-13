@@ -4,3 +4,5 @@ python-dotenv>=1,<2
 aiohttp-socks>=0.9,<0.11
 beautifulsoup4>=4.12,<5
 FunPayAPI==1.1.0
+# ЅОСΚЅ5-пpокcи для rеquеѕts (нужен, если FUNPAY_PROXY=socks5://...)
+PySocks>=1.7,<2

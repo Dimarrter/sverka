@@ -68,6 +68,13 @@ if errorlevel 1 (
     echo [!] FUNPAY_GOLDEN_KEY не заполнен — автовыдача работать не будет. Откройте .env и впишите golden_key.
 )
 
+rem --- проверка пути до OpenAI (прокси/страна выхода): start.bat proxy ---
+if /i "%~1"=="proxy" (
+    call :ensure_venv || exit /b 1
+    "%VPY%" proxy_check.py
+    exit /b %errorlevel%
+)
+
 rem --- смоук-тесты: start.bat test ---
 if /i "%~1"=="test" (
     echo.

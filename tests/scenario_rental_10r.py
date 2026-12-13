@@ -138,7 +138,8 @@ def install_fake_openai():
         journal("revoke_call", token=session_token, ok=res[0], detail=res[1])
         return res
 
-    async def fake_login_and_revoke_all(email_addr, password, totp_secret="", get_email_code=None):
+    async def fake_login_and_revoke_all(email_addr, password, totp_secret="", get_email_code=None,
+                                      force=False):   # engine передаёт force для ручного /revoke
         w = load_world()
         entry = w["logins"].get(email_addr, {})
         if entry.get("ok"):

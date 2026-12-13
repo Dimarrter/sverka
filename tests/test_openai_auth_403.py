@@ -44,7 +44,9 @@ def make_app(state):
     async def oauth_authorize(request):
         state["hits"]["oauth_authorize"] += 1
         if state.get("block_oauth"):
-            return web.Response(status=403, text=CF_PAGE, content_type="text/html")
+            # как в бою: Cloudflare-страница с Server/cf-ray, без тела-«причины»
+            return web.Response(status=403, text=CF_PAGE, content_type="text/html",
+                                headers={"Server": "cloudflare", "CF-Ray": "7f0a1b2c3d4e5f60-ARN"})
         raise web.HTTPFound(location=state["base"] + "/authorize?ticket=T1")
 
     async def email_password(request):
@@ -245,6 +247,9 @@ def test_cooldown_and_force():
 
     r1, h1, r2, h2, r3, h3 = run(state, go)
     assert r1[0] == "" and "[access]" in r1[1]
+    assert "резервный вход не дал ticket/callback" in r1[1]
+    assert "edge/cloudflare" in r1[1] and "заголовок страницы" in r1[1]  # диагноз и на резервном пути
+    assert "OPENAI_PROXY" in r1[1]
     assert h1 == (1, 1)
     assert r2[0] == "" and "вход приостановлен" in r2[1] and h2 == h1   # без новых запросов
     assert r3[0] == "" and h3 == (2, 2)                                  # force: одна попытка

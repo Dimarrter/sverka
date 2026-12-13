@@ -645,6 +645,11 @@ class RentalEngine:
                     f"Восстановите доступ через почту и выполните: "
                     f"/rotate {escape(email_addr)} &lt;новый пароль&gt;.")
         else:
+            if "[access]" in (detail or "") and not oa.OPENAI_PROXY:
+                msg += ("\n🌐 Причина — отказ доступа до проверки пароля: IP сервера закрыт для "
+                        "OpenAI (для серверов в РФ это типичная ситуация). Задайте OPENAI_PROXY "
+                        "в .env (http:// или socks5:// из разрешённого региона), перезапустите "
+                        "бота и проверьте путь командой /proxy.")
             msg += ("\nЗакройте доступ вручную: chatgpt.com → Settings → Security → "
                     "Active sessions → Log out all (или смените пароль аккаунта). "
                     "Если смена пароля уже была — восстановите доступ через почту и выполните "

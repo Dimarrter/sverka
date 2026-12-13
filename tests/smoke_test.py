@@ -21,6 +21,11 @@ import engine as em  # noqa: E402
 import mailer  # noqa: E402
 import openai_auth as oa  # noqa: E402
 
+# оригиналы: ниже файл подменяет сетовые функции на заглушки — в конце возвращаем,
+# чтобы smoke_test, импортированный в один процесс с pytest-тестами, их не ломал.
+ORIG = {name: getattr(oa, name) for name in
+        ("revoke_all_sessions", "_session_alive", "login_and_revoke_all", "login_get_session_token")}
+
 sent = []          # (chat_id, text)
 admin_msgs = []
 
@@ -577,3 +582,9 @@ check("totp texts plain", "<" not in oa.code_text_totp("X", "123456", 28)
 check("help mentions codex", "codex" in oa.help_text("X", "18:00 МСК").lower())
 
 print(f"\nALL {ok} CHECKS PASSED")
+
+# --- боевые реализации обратно (см. ORIG выше) ---
+for _name, _fn in ORIG.items():
+    setattr(oa, _name, _fn)
+assert oa.revoke_all_sessions is ORIG["revoke_all_sessions"]
+
